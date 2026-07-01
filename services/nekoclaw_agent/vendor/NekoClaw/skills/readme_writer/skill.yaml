@@ -1,0 +1,20 @@
+# Skill 的稳定唯一标识，用于运行时事件和匹配。
+name: readme-writer
+
+# 给模型看的技能描述，用于自动选择时打分排序。
+description: 最适合撰写和优化项目 README 文档。
+
+# 斜杠命令别名（例如：/readme_writer）。
+command: readme_writer
+
+# 是否允许用户通过命令显式触发该 skill。
+user-invocable: true
+
+# 是否允许模型在自动匹配阶段选择该 skill。
+auto-select: true
+
+# 注册该 skill 工具的 Python 文件路径（相对当前 skill 目录）。
+tool-file: tools.py
+
+# tool-file 中的入口函数名，返回 list[Tool]。
+tool-entry: register_tools

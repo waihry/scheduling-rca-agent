@@ -1,4 +1,0 @@
-[submodule "services/nekoclaw_agent/vendor/NekoClaw"]
-	path = services/nekoclaw_agent/vendor/NekoClaw
-	url = https://github.com/Neko-Agents/NekoClaw.git
-	branch = main
