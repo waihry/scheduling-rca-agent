@@ -1,0 +1,7 @@
+name: scheduling-rca
+description: Ontology-guided ReAct RCA for scheduling tasks, cost anomalies, order coverage, material, production, resource, substitution, setup, holding, and data issues.
+command: scheduling_rca
+user-invocable: true
+auto-select: true
+tool-file: ../../services/nekoclaw_agent/skills/scheduling_rca/tools.py
+tool-entry: register_tools

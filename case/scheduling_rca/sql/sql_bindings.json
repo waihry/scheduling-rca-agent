@@ -1,0 +1,472 @@
+{
+  "name": "scheduling-rca-sql-bindings",
+  "version": "0.2.0",
+  "database": "data/demo.db",
+  "execution_policy": {
+    "parameter_style": "named",
+    "allowed_executors": ["sqlite"],
+    "llm_may_generate_sql": false,
+    "note": "SQL 只能来自本文件绑定，LLM 只能选择 sql_ref 和填入参数。"
+  },
+  "bindings": {
+    "profile_table_counts": {
+      "description": "核验 RCA 相关表的行数。",
+      "params": [],
+      "source_tables": [
+        "algorithm_task", "biz_order", "biz_order_delivery_result",
+        "biz_machine_production_result", "biz_cost_result", "business_log",
+        "biz_item", "biz_item_machine_relation", "biz_item_tool_relation",
+        "biz_process", "biz_process_step_input", "biz_process_step_output"
+      ],
+      "sql_lines": [
+        "SELECT 'algorithm_task' AS table_name, COUNT(*) AS row_count FROM algorithm_task",
+        "UNION ALL SELECT 'biz_order', COUNT(*) FROM biz_order",
+        "UNION ALL SELECT 'biz_order_delivery_result', COUNT(*) FROM biz_order_delivery_result",
+        "UNION ALL SELECT 'biz_machine_production_result', COUNT(*) FROM biz_machine_production_result",
+        "UNION ALL SELECT 'biz_cost_result', COUNT(*) FROM biz_cost_result",
+        "UNION ALL SELECT 'business_log', COUNT(*) FROM business_log",
+        "UNION ALL SELECT 'biz_item', COUNT(*) FROM biz_item",
+        "UNION ALL SELECT 'biz_item_machine_relation', COUNT(*) FROM biz_item_machine_relation",
+        "UNION ALL SELECT 'biz_item_tool_relation', COUNT(*) FROM biz_item_tool_relation",
+        "UNION ALL SELECT 'biz_process', COUNT(*) FROM biz_process",
+        "UNION ALL SELECT 'biz_process_step_input', COUNT(*) FROM biz_process_step_input",
+        "UNION ALL SELECT 'biz_process_step_output', COUNT(*) FROM biz_process_step_output"
+      ]
+    },
+    "profile_task_costs": {
+      "description": "列出各 task 的成本结果和 algorithm_task 元数据。",
+      "params": [],
+      "source_tables": ["algorithm_task", "biz_cost_result"],
+      "sql_lines": [
+        "SELECT",
+        "  c.task_id,",
+        "  t.status, t.type, t.period_start_date, t.start_time, t.complete_time,",
+        "  c.production_cost, c.setup_cost, c.delay_cost, c.expiry_cost,",
+        "  c.holding_cost, c.safe_holding_cost, c.substitution_cost, c.total_cost",
+        "FROM biz_cost_result c",
+        "LEFT JOIN algorithm_task t ON t.task_id = c.task_id",
+        "ORDER BY c.task_id"
+      ]
+    },
+    "task.check_data_presence": {
+      "description": "检查 SQLite 原始库中当前 task 的关键表记录是否存在。",
+      "params": ["task_id"],
+      "source_tables": [
+        "algorithm_task", "biz_cost_result", "biz_order_delivery_result",
+        "biz_machine_production_result", "biz_item_substitution_result", "business_log"
+      ],
+      "sql_lines": [
+        "SELECT",
+        "  :task_id AS task_id,",
+        "  (SELECT COUNT(*) FROM algorithm_task WHERE task_id = :task_id) AS algorithm_task_rows,",
+        "  (SELECT COUNT(*) FROM biz_cost_result WHERE task_id = :task_id) AS cost_result_rows,",
+        "  (SELECT COUNT(*) FROM biz_order_delivery_result WHERE task_id = :task_id) AS delivery_rows,",
+        "  (SELECT COUNT(*) FROM biz_machine_production_result WHERE task_id = :task_id) AS production_rows,",
+        "  (SELECT COUNT(*) FROM biz_item_substitution_result WHERE task_id = :task_id) AS substitution_rows,",
+        "  (SELECT COUNT(*) FROM business_log WHERE task_id = :task_id) AS log_rows"
+      ]
+    },
+    "order.check_delivery_mapping": {
+      "description": "核验指定 task 的 DeliveryResult.order_code 是否能直接匹配原始订单号。",
+      "params": ["task_id"],
+      "source_tables": ["biz_order", "biz_order_delivery_result"],
+      "sql_lines": [
+        "WITH original_orders AS (",
+        "  SELECT DISTINCT order_code FROM biz_order",
+        ")",
+        "SELECT",
+        "  d.task_id,",
+        "  COUNT(DISTINCT d.order_code) AS delivery_order_codes,",
+        "  COUNT(DISTINCT o.order_code) AS matched_original_codes,",
+        "  COUNT(*) AS delivery_rows,",
+        "  SUM(d.quantity) AS delivered_quantity",
+        "FROM biz_order_delivery_result d",
+        "LEFT JOIN original_orders o ON o.order_code = d.order_code",
+        "WHERE d.task_id = :task_id",
+        "GROUP BY d.task_id"
+      ]
+    },
+    "order.calculate_coverage_gap": {
+      "description": "基于交付映射计算指定 task 的订单欠交。",
+      "params": ["task_id", "order_code"],
+      "source_tables": ["biz_order", "biz_order_delivery_result"],
+      "sql_lines": [
+        "WITH order_qty AS (",
+        "  SELECT order_code, SUM(quantity) AS required_quantity, MAX(last_due_date) AS due_date",
+        "  FROM biz_order GROUP BY order_code",
+        "),",
+        "delivery_group AS (",
+        "  SELECT task_id, order_code AS delivery_order_code, SUM(quantity) AS delivered_quantity,",
+        "    MAX(datetime(delivery_day / 1000, 'unixepoch')) AS max_delivery_day_utc",
+        "  FROM biz_order_delivery_result WHERE task_id = :task_id",
+        "  GROUP BY task_id, order_code",
+        "),",
+        "direct_map AS (",
+        "  SELECT oq.order_code, oq.required_quantity, oq.due_date,",
+        "    dg.delivery_order_code, dg.delivered_quantity, dg.max_delivery_day_utc,",
+        "    'direct_order_code' AS mapping_method, 1.0 AS mapping_confidence",
+        "  FROM order_qty oq JOIN delivery_group dg ON dg.delivery_order_code = oq.order_code",
+        "),",
+        "item_set_map AS (",
+        "  SELECT oq.order_code, oq.required_quantity, oq.due_date,",
+        "    dg.delivery_order_code, dg.delivered_quantity, dg.max_delivery_day_utc,",
+        "    'item_set_signature' AS mapping_method, 0.9 AS mapping_confidence",
+        "  FROM order_qty oq",
+        "  JOIN (SELECT order_code, GROUP_CONCAT(item_code, '_') AS item_set_signature",
+        "        FROM (SELECT DISTINCT order_code, item_code FROM biz_order ORDER BY order_code, CAST(SUBSTR(item_code, 6) AS INTEGER))",
+        "        GROUP BY order_code) os ON os.order_code = oq.order_code",
+        "  JOIN delivery_group dg ON dg.delivery_order_code LIKE os.item_set_signature || '_time_%'",
+        "  WHERE oq.order_code NOT IN (SELECT order_code FROM direct_map)",
+        "),",
+        "unique_quantity_map AS (",
+        "  SELECT order_code, required_quantity, due_date,",
+        "    delivery_order_code, delivered_quantity, max_delivery_day_utc,",
+        "    'unique_quantity' AS mapping_method, 0.5 AS mapping_confidence",
+        "  FROM (",
+        "    SELECT oq.order_code, oq.required_quantity, oq.due_date,",
+        "      dg.delivery_order_code, dg.delivered_quantity, dg.max_delivery_day_utc,",
+        "      COUNT(*) OVER (PARTITION BY oq.order_code) AS candidate_count",
+        "    FROM order_qty oq JOIN delivery_group dg ON dg.delivered_quantity = oq.required_quantity",
+        "    WHERE oq.order_code NOT IN (SELECT order_code FROM direct_map)",
+        "      AND oq.order_code NOT IN (SELECT order_code FROM item_set_map)",
+        "  ) WHERE candidate_count = 1",
+        "),",
+        "mapped AS (",
+        "  SELECT * FROM direct_map",
+        "  UNION ALL SELECT * FROM item_set_map",
+        "  UNION ALL SELECT * FROM unique_quantity_map",
+        ")",
+        "SELECT",
+        "  :task_id AS task_id,",
+        "  oq.order_code,",
+        "  oq.required_quantity,",
+        "  oq.due_date,",
+        "  COALESCE(mapped.delivered_quantity, 0) AS delivered_quantity,",
+        "  oq.required_quantity - COALESCE(mapped.delivered_quantity, 0) AS shortage_quantity,",
+        "  COALESCE(mapped.mapping_method, 'unmapped') AS mapping_method,",
+        "  COALESCE(mapped.mapping_confidence, 0.0) AS mapping_confidence",
+        "FROM order_qty oq",
+        "LEFT JOIN mapped ON mapped.order_code = oq.order_code",
+        "WHERE (:order_code IS NULL OR oq.order_code = :order_code)",
+        "ORDER BY shortage_quantity DESC, order_code"
+      ]
+    },
+    "order.detect_late_delivery": {
+      "description": "基于交付映射检测晚交订单。",
+      "params": ["task_id", "order_code"],
+      "source_tables": ["biz_order", "biz_order_delivery_result"],
+      "sql_lines": [
+        "WITH order_qty AS (",
+        "  SELECT order_code, SUM(quantity) AS required_quantity, MAX(last_due_date) AS due_date",
+        "  FROM biz_order GROUP BY order_code",
+        "),",
+        "delivery_group AS (",
+        "  SELECT task_id, order_code AS delivery_order_code, SUM(quantity) AS delivered_quantity,",
+        "    MAX(datetime(delivery_day / 1000, 'unixepoch')) AS max_delivery_day_utc",
+        "  FROM biz_order_delivery_result WHERE task_id = :task_id",
+        "  GROUP BY task_id, order_code",
+        "),",
+        "direct_map AS (",
+        "  SELECT oq.order_code, oq.due_date, dg.max_delivery_day_utc, 'direct_order_code' AS mapping_method",
+        "  FROM order_qty oq JOIN delivery_group dg ON dg.delivery_order_code = oq.order_code",
+        "),",
+        "item_set_map AS (",
+        "  SELECT oq.order_code, oq.due_date, dg.max_delivery_day_utc, 'item_set_signature' AS mapping_method",
+        "  FROM order_qty oq",
+        "  JOIN (SELECT order_code, GROUP_CONCAT(item_code, '_') AS item_set_signature",
+        "        FROM (SELECT DISTINCT order_code, item_code FROM biz_order ORDER BY order_code, CAST(SUBSTR(item_code, 6) AS INTEGER))",
+        "        GROUP BY order_code) os ON os.order_code = oq.order_code",
+        "  JOIN delivery_group dg ON dg.delivery_order_code LIKE os.item_set_signature || '_time_%'",
+        "  WHERE oq.order_code NOT IN (SELECT order_code FROM direct_map)",
+        "),",
+        "unique_quantity_map AS (",
+        "  SELECT order_code, due_date, max_delivery_day_utc, 'unique_quantity' AS mapping_method",
+        "  FROM (",
+        "    SELECT oq.order_code, oq.due_date, dg.max_delivery_day_utc,",
+        "      COUNT(*) OVER (PARTITION BY oq.order_code) AS candidate_count",
+        "    FROM order_qty oq JOIN delivery_group dg ON dg.delivered_quantity = oq.required_quantity",
+        "    WHERE oq.order_code NOT IN (SELECT order_code FROM direct_map)",
+        "      AND oq.order_code NOT IN (SELECT order_code FROM item_set_map)",
+        "  ) WHERE candidate_count = 1",
+        "),",
+        "mapped AS (",
+        "  SELECT * FROM direct_map UNION ALL SELECT * FROM item_set_map UNION ALL SELECT * FROM unique_quantity_map",
+        ")",
+        "SELECT",
+        "  :task_id AS task_id,",
+        "  order_code, due_date, max_delivery_day_utc,",
+        "  ROUND(julianday(max_delivery_day_utc) - julianday(due_date), 4) AS late_days,",
+        "  mapping_method",
+        "FROM mapped",
+        "WHERE max_delivery_day_utc > due_date",
+        "  AND (:order_code IS NULL OR order_code = :order_code)",
+        "ORDER BY late_days DESC, order_code"
+      ]
+    },
+    "order.rank_items": {
+      "description": "按订单行需求量排序物料。",
+      "params": ["task_id", "order_code"],
+      "source_tables": ["biz_order", "biz_item"],
+      "sql_lines": [
+        "SELECT",
+        "  :task_id AS task_id,",
+        "  o.order_code, o.item_code, i.item_name,",
+        "  o.quantity AS order_line_quantity",
+        "FROM biz_order o",
+        "LEFT JOIN biz_item i ON i.item_code = o.item_code",
+        "WHERE o.order_code = :order_code",
+        "ORDER BY o.quantity DESC, o.item_code"
+      ]
+    },
+    "item.get_inventory": {
+      "description": "查询物料库存总量。",
+      "params": ["item_code"],
+      "source_tables": ["biz_inv"],
+      "sql_lines": [
+        "SELECT item_code, SUM(quantity) AS inventory_quantity, COUNT(*) AS inventory_rows",
+        "FROM biz_inv WHERE item_code = :item_code",
+        "GROUP BY item_code"
+      ]
+    },
+    "item.get_supply": {
+      "description": "检查物料在指定 task 和对照 task 的产出、全局订单需求、库存。",
+      "params": ["task_id", "baseline_task_id", "item_code"],
+      "source_tables": ["biz_order", "biz_inv", "biz_machine_production_result"],
+      "sql_lines": [
+        "WITH demand AS (",
+        "  SELECT item_code, SUM(quantity) AS global_order_quantity",
+        "  FROM biz_order WHERE item_code = :item_code",
+        "  GROUP BY item_code",
+        "),",
+        "inv AS (",
+        "  SELECT item_code, SUM(quantity) AS inventory_quantity",
+        "  FROM biz_inv WHERE item_code = :item_code",
+        "  GROUP BY item_code",
+        "),",
+        "task_prod AS (",
+        "  SELECT item_code, SUM(amount) AS task_produced_quantity",
+        "  FROM biz_machine_production_result",
+        "  WHERE task_id = :task_id AND item_code = :item_code",
+        "  GROUP BY item_code",
+        "),",
+        "baseline_prod AS (",
+        "  SELECT item_code, SUM(amount) AS baseline_produced_quantity",
+        "  FROM biz_machine_production_result",
+        "  WHERE task_id = :baseline_task_id AND item_code = :item_code",
+        "  GROUP BY item_code",
+        ")",
+        "SELECT",
+        "  :task_id AS task_id, :baseline_task_id AS baseline_task_id, :item_code AS item_code,",
+        "  COALESCE(d.global_order_quantity, 0) AS global_order_quantity,",
+        "  COALESCE(inv.inventory_quantity, 0) AS inventory_quantity,",
+        "  COALESCE(tp.task_produced_quantity, 0) AS task_produced_quantity,",
+        "  COALESCE(bp.baseline_produced_quantity, 0) AS baseline_produced_quantity",
+        "FROM (SELECT :item_code AS item_code) x",
+        "LEFT JOIN demand d ON d.item_code = x.item_code",
+        "LEFT JOIN inv ON inv.item_code = x.item_code",
+        "LEFT JOIN task_prod tp ON tp.item_code = x.item_code",
+        "LEFT JOIN baseline_prod bp ON bp.item_code = x.item_code"
+      ]
+    },
+    "item.get_resources": {
+      "description": "检查物料的可用机器和工装绑定。",
+      "params": ["item_code"],
+      "source_tables": ["biz_item_machine_relation", "biz_machine", "biz_item_tool_relation", "biz_tool"],
+      "sql_lines": [
+        "WITH machines AS (",
+        "  SELECT r.item_code, COUNT(DISTINCT r.machine_code) AS machine_count,",
+        "    GROUP_CONCAT(DISTINCT r.machine_code) AS machine_codes",
+        "  FROM biz_item_machine_relation r WHERE r.item_code = :item_code",
+        "  GROUP BY r.item_code",
+        "),",
+        "tools AS (",
+        "  SELECT r.item_code, COUNT(DISTINCT r.tool_code) AS tool_count,",
+        "    GROUP_CONCAT(DISTINCT r.tool_code) AS tool_codes",
+        "  FROM biz_item_tool_relation r WHERE r.item_code = :item_code",
+        "  GROUP BY r.item_code",
+        ")",
+        "SELECT",
+        "  :item_code AS item_code,",
+        "  COALESCE(m.machine_count, 0) AS machine_count, m.machine_codes,",
+        "  COALESCE(t.tool_count, 0) AS tool_count, t.tool_codes",
+        "FROM (SELECT :item_code AS item_code) x",
+        "LEFT JOIN machines m ON m.item_code = x.item_code",
+        "LEFT JOIN tools t ON t.item_code = x.item_code"
+      ]
+    },
+    "item.get_bom_inputs": {
+      "description": "检查目标物料的工艺输入物料。",
+      "params": ["item_code"],
+      "source_tables": ["biz_process", "biz_process_step", "biz_process_step_input", "biz_process_step_output"],
+      "sql_lines": [
+        "SELECT",
+        "  p.item_code AS output_item_code, p.process_code,",
+        "  s.process_step_code,",
+        "  i.input_item_code, i.quantity AS input_quantity,",
+        "  o.output_item_code AS step_output_item_code, o.quantity AS output_quantity",
+        "FROM biz_process p",
+        "JOIN biz_process_step s ON s.process_id = p.id",
+        "LEFT JOIN biz_process_step_input i ON i.process_step_id = s.id",
+        "LEFT JOIN biz_process_step_output o ON o.process_step_id = s.id",
+        "WHERE p.item_code = :item_code",
+        "ORDER BY p.item_code, s.step_sequence, i.input_item_code"
+      ]
+    },
+    "item.get_production": {
+      "description": "检查指定 task 和物料实际在哪些机器/工装上生产。",
+      "params": ["task_id", "item_code"],
+      "source_tables": ["biz_machine_production_result"],
+      "sql_lines": [
+        "SELECT",
+        "  task_id, item_code, machine_code, tool_code,",
+        "  SUM(amount) AS produced_quantity,",
+        "  MIN(day) AS first_day_raw, MAX(day) AS last_day_raw,",
+        "  MIN(datetime(day / 1000, 'unixepoch')) AS first_day_utc,",
+        "  MAX(datetime(day / 1000, 'unixepoch')) AS last_day_utc,",
+        "  COUNT(*) AS production_rows",
+        "FROM biz_machine_production_result",
+        "WHERE task_id = :task_id AND item_code = :item_code",
+        "GROUP BY task_id, item_code, machine_code, tool_code",
+        "ORDER BY produced_quantity DESC, machine_code, tool_code"
+      ]
+    },
+    "item.get_substitutions": {
+      "description": "查询物料的替代主数据关系。",
+      "params": ["item_code"],
+      "source_tables": ["biz_item_substitution"],
+      "sql_lines": [
+        "SELECT item_code, substitution_item_code",
+        "FROM biz_item_substitution WHERE item_code = :item_code",
+        "ORDER BY item_code, substitution_item_code"
+      ]
+    },
+    "item.get_task_substitutions": {
+      "description": "查询指定 task 中物料的实际替代执行结果。",
+      "params": ["task_id", "item_code"],
+      "source_tables": ["biz_item_substitution_result"],
+      "sql_lines": [
+        "SELECT *",
+        "FROM biz_item_substitution_result",
+        "WHERE task_id = :task_id AND item_code = :item_code",
+        "ORDER BY item_code, substitute_item_code"
+      ]
+    },
+    "item.get_task_substitution_logs": {
+      "description": "查询指定 task 中物料相关的替代触发日志。",
+      "params": ["task_id", "item_code"],
+      "source_tables": ["biz_item_substitution_log"],
+      "sql_lines": [
+        "SELECT id, task_id, order_code, original_pid, substitution_pid, day, qty_orig_equiv, trigger_reason, remark",
+        "FROM biz_item_substitution_log",
+        "WHERE task_id = :task_id",
+        "  AND (:item_code IS NULL OR original_pid = :item_code OR substitution_pid = :item_code OR trigger_reason LIKE '%' || :item_code || '%')",
+        "ORDER BY day, id"
+      ]
+    },
+    "machine.get_calendar": {
+      "description": "查询机器的生产时间分布。",
+      "params": ["task_id", "machine_code"],
+      "source_tables": ["biz_machine_production_result"],
+      "sql_lines": [
+        "SELECT",
+        "  machine_code,",
+        "  MIN(datetime(day / 1000, 'unixepoch')) AS first_production_day,",
+        "  MAX(datetime(day / 1000, 'unixepoch')) AS last_production_day,",
+        "  COUNT(DISTINCT datetime(day / 1000, 'unixepoch')) AS active_days,",
+        "  COUNT(*) AS production_rows,",
+        "  SUM(amount) AS total_production",
+        "FROM biz_machine_production_result",
+        "WHERE task_id = :task_id AND machine_code = :machine_code",
+        "GROUP BY machine_code"
+      ]
+    },
+    "machine.get_load": {
+      "description": "计算机器的生产负载与容量对比。",
+      "params": ["task_id", "machine_code"],
+      "source_tables": ["biz_machine", "biz_machine_production_result"],
+      "sql_lines": [
+        "SELECT",
+        "  m.machine_code, m.capacity, m.extra_capacity, m.parallel, m.category,",
+        "  COALESCE(p.total_production, 0) AS total_production,",
+        "  COALESCE(p.active_days, 0) AS active_days",
+        "FROM biz_machine m",
+        "LEFT JOIN (",
+        "  SELECT machine_code, SUM(amount) AS total_production,",
+        "    COUNT(DISTINCT datetime(day / 1000, 'unixepoch')) AS active_days",
+        "  FROM biz_machine_production_result",
+        "  WHERE task_id = :task_id AND machine_code = :machine_code",
+        "  GROUP BY machine_code",
+        ") p ON p.machine_code = m.machine_code",
+        "WHERE m.machine_code = :machine_code"
+      ]
+    },
+    "machine.get_switches": {
+      "description": "查询机器上的生产序列，分析 item 和 tool 切换。",
+      "params": ["task_id", "machine_code"],
+      "source_tables": ["biz_machine_production_result"],
+      "sql_lines": [
+        "SELECT",
+        "  machine_code, item_code, tool_code, amount,",
+        "  datetime(day / 1000, 'unixepoch') AS production_day,",
+        "  position",
+        "FROM biz_machine_production_result",
+        "WHERE task_id = :task_id AND machine_code = :machine_code",
+        "ORDER BY day, position"
+      ]
+    },
+    "tool.get_usage": {
+      "description": "查询工装在指定 task 中的使用情况。",
+      "params": ["task_id", "tool_code"],
+      "source_tables": ["biz_machine_production_result"],
+      "sql_lines": [
+        "SELECT",
+        "  tool_code,",
+        "  COUNT(DISTINCT machine_code) AS machines_used,",
+        "  COUNT(DISTINCT item_code) AS items_produced,",
+        "  SUM(amount) AS total_amount,",
+        "  COUNT(*) AS usage_rows",
+        "FROM biz_machine_production_result",
+        "WHERE task_id = :task_id AND tool_code = :tool_code",
+        "GROUP BY tool_code"
+      ]
+    },
+    "tool.get_availability": {
+      "description": "查询工装容量和使用情况对比。",
+      "params": ["task_id", "tool_code"],
+      "source_tables": ["biz_tool", "biz_machine_production_result"],
+      "sql_lines": [
+        "SELECT",
+        "  t.tool_code, t.tool_name, t.capacity,",
+        "  COALESCE(p.total_amount, 0) AS total_amount,",
+        "  COALESCE(p.machines_used, 0) AS machines_used",
+        "FROM biz_tool t",
+        "LEFT JOIN (",
+        "  SELECT tool_code, SUM(amount) AS total_amount,",
+        "    COUNT(DISTINCT machine_code) AS machines_used",
+        "  FROM biz_machine_production_result",
+        "  WHERE task_id = :task_id AND tool_code = :tool_code",
+        "  GROUP BY tool_code",
+        ") p ON p.tool_code = t.tool_code",
+        "WHERE t.tool_code = :tool_code"
+      ]
+    },
+    "log.inspect": {
+      "description": "检查指定 task 的业务日志，可选按 item_code 过滤。",
+      "params": ["task_id", "item_code"],
+      "source_tables": ["business_log"],
+      "sql_lines": [
+        "SELECT id, task_id, type, log",
+        "FROM business_log",
+        "WHERE task_id = :task_id",
+        "  AND (:item_code IS NULL OR log LIKE '%' || :item_code || '%')",
+        "ORDER BY id"
+      ]
+    },
+    "diagnostic.raw_table_rows": {
+      "description": "诊断：直接查询指定表的前 N 行。仅用于数据诊断，不用于正常 RCA。",
+      "params": ["table_name", "limit_count"],
+      "source_tables": [],
+      "sql_lines": ["SELECT * FROM ${table_name} LIMIT ${limit_count}"]
+    }
+  }
+}

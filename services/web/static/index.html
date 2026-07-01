@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>通用排程 RCA 分析控制台</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <section class="shell-head">
+        <div>
+          <p class="eyebrow">Scheduling RCA</p>
+          <h1>通用排程 RCA 分析控制台</h1>
+        </div>
+        <strong id="service-status" class="service-status">检查中</strong>
+      </section>
+
+      <form id="query-form" class="query-panel">
+        <label>
+          <span>Task ID</span>
+          <input id="task-id" name="taskId" value="990000000000000021" inputmode="numeric" />
+        </label>
+        <label class="question-field">
+          <span>用户问题</span>
+          <textarea id="question" rows="3">为什么任务 990000000000000021 有延期成本？</textarea>
+        </label>
+        <button id="build-graph" class="secondary-button" type="button">构建 / 更新知识图谱</button>
+        <button id="analyze-question" type="submit">开始分析</button>
+      </form>
+
+      <section class="summary-grid">
+        <article>
+          <span>Session</span>
+          <strong id="session-id">-</strong>
+        </article>
+        <article>
+          <span>图谱 ID</span>
+          <strong id="graph-id">-</strong>
+        </article>
+        <article>
+          <span>分析步数</span>
+          <strong id="step-count">-</strong>
+        </article>
+        <article>
+          <span>延期成本</span>
+          <strong id="delay-cost">-</strong>
+        </article>
+      </section>
+
+      <section class="result-layout">
+        <article class="answer-panel">
+          <div class="section-title">
+            <h2>业务 RCA 报告</h2>
+            <span id="analysis-state">等待分析</span>
+          </div>
+          <div id="root-cause-text" class="report-markdown">
+            数据有变化时先构建知识图谱；图谱不变时直接开始分析。
+          </div>
+        </article>
+
+        <article class="graph-panel">
+          <div class="section-title">
+            <h2>本次证据图谱</h2>
+            <span id="graph-count">0 nodes</span>
+          </div>
+          <div id="graph-view" class="graph-view">暂无图谱数据。</div>
+        </article>
+
+        <article class="trace-panel">
+          <div class="section-title">
+            <h2>调试详情</h2>
+            <span id="trace-count">0 steps</span>
+          </div>
+          <div id="steps-view" class="steps-view">暂无分析步骤。</div>
+        </article>
+      </section>
+    </main>
+    <script src="./app.js"></script>
+  </body>
+</html>

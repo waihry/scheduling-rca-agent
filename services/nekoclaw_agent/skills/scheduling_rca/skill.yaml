@@ -1,0 +1,7 @@
+name: scheduling-rca
+description: Ontology-guided ReAct RCA for scheduling and production planning root cause analysis. Supports task cost, order coverage, material shortage, production, resource, substitution, setup, holding, and data issues.
+command: scheduling_rca
+user-invocable: true
+auto-select: true
+tool-file: tools.py
+tool-entry: register_tools

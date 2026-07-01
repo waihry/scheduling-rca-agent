@@ -1,0 +1,7 @@
+name: order-delay-rca
+description: Build and query a Neo4j evidence graph for order delay cost root cause analysis.
+command: order_delay_rca
+user-invocable: false
+auto-select: false
+tool-file: tools.py
+tool-entry: register_tools

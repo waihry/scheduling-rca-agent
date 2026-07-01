@@ -1,0 +1,824 @@
+{
+  "ontology": {
+    "name": "order-shortage-delay-cost-rca",
+    "label": "订单欠交/延期成本 RCA 本体",
+    "version": "0.1.0",
+    "scope": "围绕 data/demo.db 中的排程结果回答为什么订单欠交，以及为什么产生延期成本",
+    "source_database": "data/demo.db",
+    "primary_question": "为什么订单延期/欠交？",
+    "first_phase_interpretation": "当前 DEMO 中，延期成本的主线证据不是 delivery_day > due_date，而是订单需求没有被交付结果完整覆盖，即 OrderShortage / OrderNotCovered。",
+    "rules": [
+      "所有事实必须来自 Action 输出或 KG Evidence。",
+      "LLM 不允许直接生成并执行 SQL。",
+      "LLM 可以提出候选根因，但候选根因必须引用 Evidence。",
+      "DeliveryResult.order_code 不保证等于 Order.order_code，必须先经过 DeliveryMapping。",
+      "delay_cost 只能作为异常信号，不能单独作为根因。",
+      "回答为什么订单延期时，必须先区分 LateDelivery 和 OrderShortage；当前 demo 主异常是 OrderShortage。"
+    ]
+  },
+  "resource_types": {
+    "Class": "业务对象、结果对象或分析对象",
+    "Property": "Class 上的可观测属性",
+    "Relation": "Class 之间的稳定语义关系",
+    "Action": "LLM 可选择调用的固定工具接口",
+    "Evidence": "可验证事实，来自 SQL、Python 或 KG 查询"
+  },
+  "classes": {
+    "Task": {
+      "label": "排程任务",
+      "category": "business_context",
+      "meaning": "一次排程算法运行或一次结果输出的 task_id 作用域。",
+      "source": {
+        "tables": [
+          "algorithm_task",
+          "biz_cost_result",
+          "biz_order_delivery_result",
+          "biz_machine_production_result",
+          "business_log"
+        ],
+        "note": "algorithm_task 当前只覆盖部分 task_id，因此 Task 应优先按结果表中的 task_id 联合理解。"
+      },
+      "identity": {
+        "id_template": "task:{task_id}",
+        "key_fields": [
+          "task_id"
+        ]
+      },
+      "properties": [
+        "task_id",
+        "status",
+        "type",
+        "period_start_date",
+        "start_time",
+        "complete_time"
+      ]
+    },
+    "CostResult": {
+      "label": "成本结果",
+      "category": "result_entity",
+      "meaning": "task 级成本汇总，用于发现异常信号。",
+      "source": {
+        "table": "biz_cost_result"
+      },
+      "identity": {
+        "id_template": "cost-result:{task_id}",
+        "key_fields": [
+          "task_id"
+        ]
+      },
+      "properties": [
+        "delay_cost",
+        "total_cost",
+        "setup_cost",
+        "holding_cost",
+        "substitution_cost"
+      ],
+      "cannot_support": [
+        "不能单独解释根因",
+        "不能单独证明晚交或欠交",
+        "只能提示该 task 存在需要追溯的成本异常"
+      ]
+    },
+    "Order": {
+      "label": "原始订单",
+      "category": "business_entity",
+      "meaning": "按 biz_order.order_code 聚合的客户订单。",
+      "source": {
+        "table": "biz_order",
+        "grain": "order_code"
+      },
+      "identity": {
+        "id_template": "order:{order_code}",
+        "key_fields": [
+          "order_code"
+        ]
+      },
+      "properties": [
+        "order_code",
+        "last_due_date",
+        "priority",
+        "required_quantity",
+        "line_count"
+      ]
+    },
+    "OrderLine": {
+      "label": "订单行",
+      "category": "business_entity",
+      "meaning": "订单中的一个物料需求行。",
+      "source": {
+        "table": "biz_order",
+        "grain": "order_code + item_code + id"
+      },
+      "identity": {
+        "id_template": "order-line:{order_code}:{item_code}:{id}",
+        "key_fields": [
+          "id"
+        ]
+      },
+      "properties": [
+        "order_code",
+        "item_code",
+        "quantity",
+        "last_due_date",
+        "priority"
+      ]
+    },
+    "Item": {
+      "label": "物料",
+      "category": "business_entity",
+      "meaning": "订单、生产、库存、机器、工装和工艺共同连接的物料节点。",
+      "source": {
+        "table": "biz_item"
+      },
+      "identity": {
+        "id_template": "item:{item_code}",
+        "key_fields": [
+          "item_code"
+        ]
+      },
+      "properties": [
+        "item_code",
+        "item_name",
+        "lead_time",
+        "product_type",
+        "min_produce_amount",
+        "max_produce_amount"
+      ]
+    },
+    "DeliveryResult": {
+      "label": "交付结果行",
+      "category": "result_entity",
+      "meaning": "排程任务输出的订单交付结果行。",
+      "source": {
+        "table": "biz_order_delivery_result",
+        "grain": "id"
+      },
+      "identity": {
+        "id_template": "delivery-result:{task_id}:{id}",
+        "key_fields": [
+          "id"
+        ]
+      },
+      "properties": [
+        "task_id",
+        "order_code",
+        "item_code",
+        "quantity",
+        "delivery_day",
+        "production_start_day",
+        "production_end_day"
+      ],
+      "warning": "order_code 在历史任务中可能不是原始订单号。"
+    },
+    "DeliveryOrderGroup": {
+      "label": "交付订单组",
+      "category": "result_entity",
+      "meaning": "同一 task_id 和 DeliveryResult.order_code 聚合后的交付组，用于映射回原始 Order。",
+      "source": {
+        "table": "biz_order_delivery_result",
+        "grain": "task_id + order_code"
+      },
+      "identity": {
+        "id_template": "delivery-group:{task_id}:{delivery_order_code_hash}",
+        "key_fields": [
+          "task_id",
+          "order_code"
+        ]
+      },
+      "properties": [
+        "task_id",
+        "delivery_order_code",
+        "delivered_quantity",
+        "delivery_item_count",
+        "max_delivery_day"
+      ]
+    },
+    "DeliveryMapping": {
+      "label": "交付到订单映射",
+      "category": "analysis_entity",
+      "meaning": "DeliveryOrderGroup 到原始 Order 的映射结果。",
+      "source": {
+        "action": "map_delivery_to_order"
+      },
+      "identity": {
+        "id_template": "delivery-mapping:{task_id}:{order_code}",
+        "key_fields": [
+          "task_id",
+          "order_code"
+        ]
+      },
+      "properties": [
+        "task_id",
+        "order_code",
+        "delivery_order_code",
+        "mapping_method",
+        "mapping_confidence",
+        "mapping_status"
+      ],
+      "mapping_methods": {
+        "direct_order_code": "DeliveryResult.order_code 与 biz_order.order_code 直接相等",
+        "item_set_signature": "DeliveryResult.order_code 以原始订单的去重 item_code 集合作为前缀",
+        "unique_quantity": "交付组总量与订单总需求唯一相等；该方法只能作为弱映射证据",
+        "unmapped": "无法映射到交付组"
+      }
+    },
+    "OrderShortage": {
+      "label": "订单欠交",
+      "category": "anomaly_entity",
+      "meaning": "原始订单需求量大于映射后的交付量；当前 demo 中这是延期成本的主线异常。",
+      "source": {
+        "action": "detect_order_shortage"
+      },
+      "identity": {
+        "id_template": "anomaly:order-shortage:{task_id}:{order_code}",
+        "key_fields": [
+          "task_id",
+          "order_code"
+        ]
+      },
+      "properties": [
+        "required_quantity",
+        "delivered_quantity",
+        "shortage_quantity",
+        "mapping_method",
+        "mapping_confidence"
+      ],
+      "formula": "shortage_quantity = required_quantity - delivered_quantity",
+      "next_actions": [
+        "rank_shortage_items",
+        "inspect_item_supply",
+        "inspect_item_resources",
+        "inspect_business_log"
+      ]
+    },
+    "LateDelivery": {
+      "label": "订单晚交",
+      "category": "anomaly_entity",
+      "meaning": "映射后的最大交付日期晚于订单交期。",
+      "source": {
+        "action": "detect_late_delivery"
+      },
+      "identity": {
+        "id_template": "anomaly:late-delivery:{task_id}:{order_code}",
+        "key_fields": [
+          "task_id",
+          "order_code"
+        ]
+      },
+      "properties": [
+        "due_date",
+        "max_delivery_day",
+        "late_days"
+      ],
+      "formula": "late_days = max_delivery_day - due_date",
+      "current_case_role": "备用异常检查项；当前核验数据中不是主线异常。"
+    },
+    "ProductionResult": {
+      "label": "生产结果",
+      "category": "result_entity",
+      "meaning": "task 中物料在机器和工装上的排产产出。",
+      "source": {
+        "table": "biz_machine_production_result"
+      },
+      "identity": {
+        "id_template": "production-result:{task_id}:{id}",
+        "key_fields": [
+          "id"
+        ]
+      },
+      "properties": [
+        "task_id",
+        "schedule_id",
+        "machine_code",
+        "tool_code",
+        "item_code",
+        "amount",
+        "day",
+        "position"
+      ]
+    },
+    "Machine": {
+      "label": "主资源/机器",
+      "category": "business_entity",
+      "meaning": "物料可生产或实际排产使用的主生产资源。",
+      "source": {
+        "table": "biz_machine"
+      },
+      "identity": {
+        "id_template": "machine:{machine_code}",
+        "key_fields": [
+          "machine_code"
+        ]
+      },
+      "properties": [
+        "machine_code",
+        "capacity",
+        "extra_capacity",
+        "parallel",
+        "identical_num",
+        "category"
+      ]
+    },
+    "Tool": {
+      "label": "副资源/工装",
+      "category": "business_entity",
+      "meaning": "物料生产需要或排产实际使用的副资源。",
+      "source": {
+        "table": "biz_tool"
+      },
+      "identity": {
+        "id_template": "tool:{tool_code}",
+        "key_fields": [
+          "tool_code"
+        ]
+      },
+      "properties": [
+        "tool_code",
+        "tool_name",
+        "capacity"
+      ]
+    },
+    "Inventory": {
+      "label": "库存",
+      "category": "business_entity",
+      "meaning": "物料初始库存或批次库存。",
+      "source": {
+        "table": "biz_inv"
+      },
+      "identity": {
+        "id_template": "inventory:{inv_code}:{item_code}",
+        "key_fields": [
+          "inv_code",
+          "item_code"
+        ]
+      },
+      "properties": [
+        "inv_code",
+        "item_code",
+        "quantity",
+        "in_date"
+      ]
+    },
+    "Process": {
+      "label": "工艺路线",
+      "category": "business_entity",
+      "meaning": "生产某物料的工艺定义。",
+      "source": {
+        "tables": [
+          "biz_process",
+          "biz_process_step",
+          "biz_process_step_input",
+          "biz_process_step_output"
+        ]
+      },
+      "identity": {
+        "id_template": "process:{process_code}",
+        "key_fields": [
+          "process_code"
+        ]
+      },
+      "properties": [
+        "process_code",
+        "item_code"
+      ]
+    },
+    "BusinessLog": {
+      "label": "业务日志",
+      "category": "evidence_entity",
+      "meaning": "task 运行或业务校验中的日志信号。",
+      "source": {
+        "table": "business_log"
+      },
+      "identity": {
+        "id_template": "business-log:{task_id}:{id}",
+        "key_fields": [
+          "id"
+        ]
+      },
+      "properties": [
+        "task_id",
+        "type",
+        "log"
+      ],
+      "warning": "日志是强提示，但不是最终证明；需要和当前主数据快照区分。"
+    },
+    "Evidence": {
+      "label": "证据",
+      "category": "evidence_entity",
+      "meaning": "支持异常或候选根因的可验证事实。",
+      "source": {
+        "tables_or_actions": [
+          "SQL action outputs",
+          "business_log",
+          "KG query outputs"
+        ]
+      },
+      "identity": {
+        "id_template": "evidence:{source}:{hash}",
+        "key_fields": [
+          "source",
+          "hash"
+        ]
+      },
+      "properties": [
+        "source_table",
+        "source_query",
+        "task_id",
+        "value",
+        "confidence"
+      ]
+    },
+    "RootCauseCandidate": {
+      "label": "候选根因",
+      "category": "analysis_entity",
+      "meaning": "LLM 或规则基于 Evidence 组织出的可能解释，不是最终定论。",
+      "source": {
+        "action": "propose_root_cause_candidates"
+      },
+      "identity": {
+        "id_template": "root-cause-candidate:{task_id}:{order_code}:{candidate_type}",
+        "key_fields": [
+          "task_id",
+          "order_code",
+          "candidate_type"
+        ]
+      },
+      "properties": [
+        "candidate_type",
+        "confidence",
+        "supporting_evidence_ids",
+        "missing_evidence"
+      ]
+    }
+  },
+  "relations": {
+    "HAS_COST": {
+      "source_class": "Task",
+      "target_class": "CostResult",
+      "meaning": "task 具有成本汇总结果",
+      "join": "Task.task_id = CostResult.task_id"
+    },
+    "HAS_LINE": {
+      "source_class": "Order",
+      "target_class": "OrderLine",
+      "meaning": "订单包含订单行",
+      "join": "Order.order_code = OrderLine.order_code"
+    },
+    "DEMANDS": {
+      "source_class": "OrderLine",
+      "target_class": "Item",
+      "meaning": "订单行需求某个物料",
+      "join": "OrderLine.item_code = Item.item_code"
+    },
+    "GENERATES_DELIVERY": {
+      "source_class": "Task",
+      "target_class": "DeliveryResult",
+      "meaning": "task 生成交付结果行",
+      "join": "Task.task_id = DeliveryResult.task_id"
+    },
+    "MAPS_TO": {
+      "source_class": "DeliveryOrderGroup",
+      "target_class": "Order",
+      "meaning": "交付组映射回原始订单",
+      "source_action": "map_delivery_to_order"
+    },
+    "FULFILLS": {
+      "source_class": "DeliveryResult",
+      "target_class": "OrderLine",
+      "meaning": "交付结果满足某个订单行的部分或全部需求",
+      "join": "通过 DeliveryMapping.order_code + item_code 连接 OrderLine"
+    },
+    "GENERATES_PRODUCTION": {
+      "source_class": "Task",
+      "target_class": "ProductionResult",
+      "meaning": "task 生成生产排程结果",
+      "join": "Task.task_id = ProductionResult.task_id"
+    },
+    "PRODUCES": {
+      "source_class": "ProductionResult",
+      "target_class": "Item",
+      "meaning": "生产结果产出某物料",
+      "join": "ProductionResult.item_code = Item.item_code"
+    },
+    "SCHEDULED_ON": {
+      "source_class": "ProductionResult",
+      "target_class": "Machine",
+      "meaning": "生产结果安排在某机器上",
+      "join": "ProductionResult.machine_code = Machine.machine_code"
+    },
+    "USES_TOOL": {
+      "source_class": "ProductionResult",
+      "target_class": "Tool",
+      "meaning": "生产结果使用某工装",
+      "join": "ProductionResult.tool_code contains Tool.tool_code"
+    },
+    "CAN_RUN_ON": {
+      "source_class": "Item",
+      "target_class": "Machine",
+      "meaning": "物料可在该机器生产",
+      "join": "biz_item_machine_relation.item_code + machine_code"
+    },
+    "REQUIRES_TOOL": {
+      "source_class": "Item",
+      "target_class": "Tool",
+      "meaning": "物料生产需要该工装",
+      "join": "biz_item_tool_relation.item_code + tool_code"
+    },
+    "HAS_PROCESS": {
+      "source_class": "Item",
+      "target_class": "Process",
+      "meaning": "物料有对应工艺路线",
+      "join": "biz_process.item_code = Item.item_code"
+    },
+    "HAS_PROCESS_INPUT": {
+      "source_class": "Item",
+      "target_class": "Item",
+      "meaning": "生产目标物料需要输入物料",
+      "join": "biz_process -> biz_process_step_input.input_item_code"
+    },
+    "MENTIONS_ITEM": {
+      "source_class": "BusinessLog",
+      "target_class": "Item",
+      "meaning": "业务日志文本提到某物料",
+      "join": "business_log.log LIKE '%' || item_code || '%'"
+    },
+    "AFFECTS_ORDER": {
+      "source_class": "OrderShortage",
+      "target_class": "Order",
+      "meaning": "欠交异常影响某订单"
+    },
+    "AFFECTS_ITEM": {
+      "source_class": "OrderShortage",
+      "target_class": "Item",
+      "meaning": "欠交异常涉及某物料"
+    },
+    "SUPPORTS": {
+      "source_class": "Evidence",
+      "target_class": "OrderShortage",
+      "meaning": "证据支持某异常判断"
+    },
+    "EXPLAINS": {
+      "source_class": "RootCauseCandidate",
+      "target_class": "OrderShortage",
+      "meaning": "候选根因解释某异常"
+    }
+  },
+  "actions": {
+    "profile_data_relationships": {
+      "label": "核验数据关系",
+      "executor": "sql",
+      "sql_refs": [
+        "profile_table_counts",
+        "profile_task_costs",
+        "profile_delivery_mapping_by_task"
+      ],
+      "outputs": [
+        "Evidence"
+      ]
+    },
+    "map_delivery_to_order": {
+      "label": "交付结果映射原始订单",
+      "executor": "sql",
+      "sql_ref": "map_delivery_to_order",
+      "inputs": {
+        "task_id": {
+          "type": "integer",
+          "required": true
+        }
+      },
+      "outputs": [
+        "DeliveryMapping"
+      ],
+      "llm_use": "必须在判断欠交或晚交前执行。"
+    },
+    "detect_order_shortage": {
+      "label": "检测订单欠交",
+      "executor": "sql",
+      "sql_ref": "detect_order_shortage",
+      "inputs": {
+        "task_id": {
+          "type": "integer",
+          "required": true
+        },
+        "order_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "outputs": [
+        "OrderShortage"
+      ]
+    },
+    "detect_late_delivery": {
+      "label": "检测订单晚交",
+      "executor": "sql",
+      "sql_ref": "detect_late_delivery",
+      "inputs": {
+        "task_id": {
+          "type": "integer",
+          "required": true
+        },
+        "order_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "outputs": [
+        "LateDelivery"
+      ]
+    },
+    "rank_shortage_items": {
+      "label": "排序欠交物料",
+      "executor": "sql",
+      "sql_ref": "rank_shortage_items",
+      "inputs": {
+        "task_id": {
+          "type": "integer",
+          "required": true
+        },
+        "order_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "outputs": [
+        "OrderLine",
+        "Item",
+        "Evidence"
+      ]
+    },
+    "inspect_item_supply": {
+      "label": "检查物料供给",
+      "executor": "sql",
+      "sql_ref": "inspect_item_supply",
+      "inputs": {
+        "task_id": {
+          "type": "integer",
+          "required": true
+        },
+        "baseline_task_id": {
+          "type": "integer",
+          "required": false
+        },
+        "item_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "outputs": [
+        "ProductionResult",
+        "Inventory",
+        "Evidence"
+      ]
+    },
+    "inspect_item_resources": {
+      "label": "检查物料资源约束",
+      "executor": "sql",
+      "sql_ref": "inspect_item_resources",
+      "inputs": {
+        "item_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "outputs": [
+        "Machine",
+        "Tool",
+        "Evidence"
+      ]
+    },
+    "inspect_process_inputs": {
+      "label": "检查工艺输入",
+      "executor": "sql",
+      "sql_ref": "inspect_process_inputs",
+      "inputs": {
+        "item_code": {
+          "type": "string",
+          "required": true
+        }
+      },
+      "outputs": [
+        "Process",
+        "Item",
+        "Evidence"
+      ]
+    },
+    "inspect_business_log": {
+      "label": "检查业务日志",
+      "executor": "sql",
+      "sql_ref": "inspect_business_log",
+      "inputs": {
+        "task_id": {
+          "type": "integer",
+          "required": true
+        },
+        "item_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "outputs": [
+        "BusinessLog",
+        "Evidence"
+      ]
+    },
+    "propose_root_cause_candidates": {
+      "label": "生成候选根因",
+      "executor": "llm",
+      "inputs": {
+        "evidence_subgraph": {
+          "type": "object",
+          "required": true
+        }
+      },
+      "outputs": [
+        "RootCauseCandidate"
+      ],
+      "llm_boundaries": [
+        "只能使用 evidence_subgraph 中的事实",
+        "必须标注 supporting_evidence_ids",
+        "必须标注 missing_evidence",
+        "不能把候选根因写成最终定论"
+      ]
+    },
+    "build_order_delay_subgraph": {
+      "label": "构建订单欠交/延期成本证据子图",
+      "executor": "python",
+      "inputs": {
+        "task_id": {
+          "type": "integer",
+          "required": true
+        },
+        "order_code": {
+          "type": "string",
+          "required": false
+        }
+      },
+      "outputs": [
+        "nodes",
+        "edges",
+        "evidence_subgraph"
+      ]
+    }
+  },
+  "root_cause_candidate_types": {
+    "OrderNotCovered": {
+      "meaning": "原始订单没有映射到交付组或交付量不足。",
+      "required_evidence": [
+        "OrderShortage.shortage_quantity > 0",
+        "DeliveryMapping.mapping_status"
+      ]
+    },
+    "DeliveryMappingIssue": {
+      "meaning": "交付结果 order_code 口径与原始订单不一致，导致追溯需要额外映射。",
+      "required_evidence": [
+        "DeliveryMapping.mapping_method != direct_order_code"
+      ]
+    },
+    "ItemProductionShortage": {
+      "meaning": "关键物料在异常 task 中的产出低于需求或低于对照 task。",
+      "required_evidence": [
+        "inspect_item_supply output"
+      ]
+    },
+    "MachineBindingOrRuntimeDataIssue": {
+      "meaning": "业务日志或主数据提示物料机器绑定存在风险。",
+      "required_evidence": [
+        "BusinessLog mentions item",
+        "biz_item_machine_relation current snapshot"
+      ],
+      "warning": "日志与当前主数据可能属于不同时间快照，不能直接等同。"
+    },
+    "ResourceAllocationIssue": {
+      "meaning": "物料有可用机器/工装，但异常 task 的排产分配没有覆盖需求。",
+      "required_evidence": [
+        "ProductionResult by machine/tool",
+        "CAN_RUN_ON / REQUIRES_TOOL relations"
+      ]
+    },
+    "ProcessInputConstraint": {
+      "meaning": "目标物料的上游输入物料可能限制生产。",
+      "required_evidence": [
+        "HAS_PROCESS_INPUT relation",
+        "input item supply evidence"
+      ],
+      "phase": "第一阶段只记录，不做深层递归定因。"
+    }
+  },
+  "llm_reasoning_space": {
+    "allowed": [
+      "根据 Evidence 组合多个候选根因",
+      "比较异常 task 与对照 task 的差异",
+      "提出下一步要查的 Action",
+      "指出证据缺口和不确定性",
+      "把欠交、映射异常、生产不足、资源约束组织成解释链"
+    ],
+    "forbidden": [
+      "编造数据库中不存在的字段或值",
+      "跳过 map_delivery_to_order 直接判断订单欠交",
+      "把 delay_cost 当成最终根因",
+      "把 BusinessLog 当成唯一证明",
+      "生成临时 SQL 并直接执行"
+    ]
+  }
+}

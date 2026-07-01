@@ -1,0 +1,16 @@
+.env
+.uv-cache/
+__pycache__/
+.pytest_cache/
+*.pyc
+
+data/*.db-shm
+data/*.db-wal
+data/*.bak
+
+services/**/__pycache__/
+services/**/*.pyc
+
+node_modules/
+.DS_Store
+Thumbs.db
