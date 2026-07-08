@@ -28,6 +28,7 @@ def _make_result(
     missing_evidence: list[str] | None = None,
     recommended_focus: list[EntityRef] | None = None,
     recommended_followups: list[str] | None = None,
+    decision_hints: list[dict[str, Any]] | None = None,
 ) -> ActionResult:
     return ActionResult(
         action_name=action_name,
@@ -41,6 +42,7 @@ def _make_result(
         missing_evidence=missing_evidence or [],
         recommended_focus=recommended_focus or [],
         recommended_followups=recommended_followups or [],
+        decision_hints=decision_hints or [],
     )
 
 
@@ -350,6 +352,17 @@ def list_task_delivery_relations(state: RCAState, current_entity: EntityRef, arg
 
 
 def list_task_production_relations(state: RCAState, current_entity: EntityRef, arguments: dict[str, Any]) -> ActionResult:
+    if not arguments.get("allow_full_task_scan"):
+        return _make_result(
+            "list_task_production_relations",
+            status="rejected",
+            observation=(
+                "Task-level full production scan is disabled because it can exceed Neo4j transaction memory. "
+                "First locate the delayed order item, then use inspect_item_production and machine-level actions."
+            ),
+            missing_evidence=["scoped item production evidence"],
+            recommended_followups=["inspect_order_demand", "rank_order_items", "inspect_item_production"],
+        )
     executor = arguments.get("_executor")
     rows = executor.list_task_production_relations(state.graph_id, state.task_id)
 

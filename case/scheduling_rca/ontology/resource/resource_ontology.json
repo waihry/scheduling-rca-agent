@@ -1,0 +1,1006 @@
+{
+  "resource_ontology": {
+    "name": "scheduling_rca_resource_ontology",
+    "version": "0.1.0",
+    "status": "documentation_only",
+    "source_of_truth_for_current_mapping": "services/action_service/app/graph_builder.py",
+    "runtime_consumed": false,
+    "database": {
+      "type": "sqlite",
+      "path": "data/demo.db"
+    },
+    "graph": {
+      "store": "neo4j",
+      "graph_id_template": "order-delay:{task_id}:all",
+      "node_id_rules": {
+        "Task": "task:{task_id}",
+        "CostResult": "cost-result:{id_or_hash}",
+        "Order": "order:{order_code}",
+        "Item": "item:{item_code}",
+        "Machine": "machine:{machine_code}",
+        "Tool": "tool:{tool_code}",
+        "BusinessLog": "business-log:{task_id}:{id_or_hash}"
+      },
+      "edge_id_rules": {
+        "row_backed": "{source_table}:{source_row_id}",
+        "task_order_evaluation": "task-order:{task_node_id}:{order_code}",
+        "delivery_task_order": "biz_order_delivery_result:task-order:{source_row_id}",
+        "delivery_order_item": "biz_order_delivery_result:order-item:{source_row_id}",
+        "delivery_task_item": "biz_order_delivery_result:task-item:{source_row_id}",
+        "production_task_machine": "biz_machine_production_result:task-machine:{source_row_id}",
+        "production_machine_item": "biz_machine_production_result:machine-item:{source_row_id}",
+        "production_machine_tool": "biz_machine_production_result:machine-tool:{source_row_id}"
+      },
+      "source_trace_fields": [
+        "source_table",
+        "source_row_id",
+        "edge_id"
+      ]
+    },
+    "helpers": {
+      "source_row_id": {
+        "rule": "row.id if present and non-empty, otherwise sha1(str(sorted(row.items())))[:12]",
+        "implemented_by": "_source_row_id"
+      },
+      "edge_properties": {
+        "rule": "copy all row fields, merge extra derived fields, then add source_table and source_row_id",
+        "implemented_by": "_edge_props"
+      },
+      "epoch_ms_parser": {
+        "rule": "numeric strings are treated as epoch milliseconds; ISO-like date strings are parsed as UTC epoch milliseconds",
+        "implemented_by": "_to_epoch_ms"
+      },
+      "shortage_text_parser": {
+        "rule": "parse shortage-related values from biz_item_substitution_result.remark when available",
+        "implemented_by": "_parse_shortage_from_text",
+        "derived_fields": [
+          "shortage_quantity",
+          "required_quantity",
+          "inventory_quantity",
+          "substitute_item_code",
+          "substitute_available_quantity",
+          "reason"
+        ]
+      }
+    },
+    "scope_rules": {
+      "task_order_scope": {
+        "description": "Orders included in a task graph are collected from task delivery rows and delay cost rows.",
+        "source_tables": [
+          "biz_order_delivery_result",
+          "biz_delay_cost"
+        ],
+        "key_field": "order_code",
+        "current_dirty_data_compatibility": "biz_delay_cost rows are associated to task_id by remark LIKE '%{task_id}%'."
+      },
+      "item_scope": {
+        "description": "Item-dependent BOM, substitution and resource relations are expanded from item nodes already discovered in demand and delivery/production relations.",
+        "expansion_steps": [
+          "collect item_code from current graph nodes",
+          "add BOM relations for output items in scope",
+          "collect item_code again",
+          "add substitution relations for items in scope",
+          "collect item_code again",
+          "add item properties, inventory, machine resources and tool resources"
+        ]
+      }
+    },
+    "entities": [
+      {
+        "entity_type": "Task",
+        "core_entity": true,
+        "node_id_template": "task:{task_id}",
+        "label_template": "Task {task_id}",
+        "source": {
+          "primary_table": "algorithm_task",
+          "primary_query": "SELECT * FROM algorithm_task WHERE task_id = :task_id",
+          "primary_key": "task_id",
+          "fallback": {
+            "when_no_row": true,
+            "properties": {
+              "task_id": "{task_id}"
+            }
+          },
+          "property_enrichment": [
+            {
+              "table": "biz_cost_result",
+              "query_ref": "profile_task_costs filtered by task_id",
+              "join": "biz_cost_result.task_id = algorithm_task.task_id",
+              "merge_rule": "cost fields are merged into Task properties; if a cost field name collides with an existing task field, it is prefixed with cost_",
+              "additional_properties": {
+                "cost_source_table": "biz_cost_result",
+                "cost_source_row_id": "biz_cost_result.id or task_id"
+              }
+            }
+          ]
+        },
+        "properties": {
+          "from_algorithm_task": "all columns returned by algorithm_task for the requested task_id",
+          "from_biz_cost_result": [
+            "task_id",
+            "status",
+            "type",
+            "period_start_date",
+            "start_time",
+            "production_cost",
+            "setup_cost",
+            "delay_cost",
+            "expiry_cost",
+            "holding_cost",
+            "safe_holding_cost",
+            "substitution_cost",
+            "total_cost"
+          ],
+          "derived": [
+            "cost_source_table",
+            "cost_source_row_id"
+          ]
+        }
+      },
+      {
+        "entity_type": "CostResult",
+        "core_entity": false,
+        "materialized_by_current_graph_builder": true,
+        "node_id_template": "cost-result:{id_or_hash}",
+        "label_template": "CostResult {task_id}",
+        "source": {
+          "primary_table": "biz_cost_result",
+          "primary_query": "SELECT * FROM biz_cost_result ORDER BY task_id, id",
+          "primary_key": "id",
+          "fallback_key": "sha1(row)"
+        },
+        "properties": {
+          "from_biz_cost_result": "all columns"
+        },
+        "note": "This support node is currently built by graph_builder.py even though core_entities.py does not list CostResult as a core RCA entity."
+      },
+      {
+        "entity_type": "Order",
+        "core_entity": true,
+        "node_id_template": "order:{order_code}",
+        "label_template": "{order_code}",
+        "source": {
+          "primary_table": "biz_order",
+          "primary_query": "fetch_order_headers",
+          "primary_key": "order_code",
+          "aggregation": {
+            "group_by": [
+              "order_code",
+              "lot"
+            ],
+            "fields": {
+              "last_due_date": "MAX(last_due_date)",
+              "priority": "MAX(priority)",
+              "allow_backlog": "MAX(allow_backlog)",
+              "order_quantity": "SUM(quantity)",
+              "line_count": "COUNT(*)"
+            }
+          },
+          "task_scope_filter": "if scoped_order_codes is non-empty, only include order_code in scoped_order_codes"
+        },
+        "properties": [
+          "order_code",
+          "lot",
+          "last_due_date",
+          "priority",
+          "allow_backlog",
+          "order_quantity",
+          "line_count"
+        ]
+      },
+      {
+        "entity_type": "Item",
+        "core_entity": true,
+        "node_id_template": "item:{item_code}",
+        "label_template": "item_name if available, otherwise item_code",
+        "source": {
+          "seed_sources": [
+            "biz_order.item_code",
+            "biz_order_delivery_result.item_code",
+            "biz_machine_production_result.item_code",
+            "biz_process_step_input.input_item_code",
+            "biz_process.item_code",
+            "biz_item_substitution.item_code",
+            "biz_item_substitution.substitution_item_code",
+            "biz_item_substitution_result.item_code",
+            "biz_item_substitution_result.substitute_item_code",
+            "business_log text mentions"
+          ],
+          "property_table": "biz_item",
+          "property_query": "SELECT * FROM biz_item ORDER BY item_code",
+          "property_filter": "only enrich items whose item_code is already in the graph item scope",
+          "inventory_enrichment": {
+            "table": "biz_inv",
+            "query": "SELECT item_code, SUM(quantity) AS inventory_quantity, COUNT(*) AS inventory_rows FROM biz_inv GROUP BY item_code",
+            "join": "biz_inv.item_code = Item.item_code",
+            "additional_property": {
+              "inventory_source_table": "biz_inv"
+            }
+          }
+        },
+        "properties": {
+          "minimum": [
+            "item_code"
+          ],
+          "from_biz_item": "all columns for item_code in scope",
+          "from_inventory_aggregate": [
+            "inventory_quantity",
+            "inventory_rows",
+            "inventory_source_table"
+          ]
+        }
+      },
+      {
+        "entity_type": "Machine",
+        "core_entity": true,
+        "node_id_template": "machine:{machine_code}",
+        "label_template": "{machine_code}",
+        "source": {
+          "primary_table": "biz_machine",
+          "primary_query": "SELECT * FROM biz_machine ORDER BY machine_code",
+          "primary_key": "machine_code",
+          "additional_seed_sources": [
+            "biz_machine_production_result.machine_code",
+            "biz_item_machine_relation.machine_code"
+          ]
+        },
+        "properties": {
+          "from_biz_machine": "all columns",
+          "minimum": [
+            "machine_code"
+          ]
+        }
+      },
+      {
+        "entity_type": "Tool",
+        "core_entity": true,
+        "node_id_template": "tool:{tool_code}",
+        "label_template": "{tool_code}",
+        "source": {
+          "primary_table": "biz_tool",
+          "primary_query": "SELECT * FROM biz_tool ORDER BY tool_code",
+          "primary_key": "tool_code",
+          "additional_seed_sources": [
+            "biz_machine_production_result.tool_code",
+            "biz_item_tool_relation.tool_code"
+          ]
+        },
+        "properties": {
+          "from_biz_tool": "all columns",
+          "minimum": [
+            "tool_code"
+          ]
+        },
+        "current_limitation": "graph_builder.py treats biz_machine_production_result.tool_code as a single tool code. Other action SQL supports comma-separated tool_code values, but graph_builder.py does not split them."
+      },
+      {
+        "entity_type": "BusinessLog",
+        "core_entity": true,
+        "node_id_template": "business-log:{task_id}:{id_or_hash}",
+        "label_template": "Log {id_or_hash}",
+        "source": {
+          "primary_table": "business_log",
+          "primary_query": "SELECT * FROM business_log WHERE task_id = :task_id ORDER BY id",
+          "primary_key": "id",
+          "fallback_key": "sha1(row)",
+          "task_scope_filter": "business_log.task_id = requested task_id"
+        },
+        "properties": {
+          "from_business_log": "all columns"
+        }
+      }
+    ],
+    "relations": [
+      {
+        "relation_type": "HAS_COST_RESULT",
+        "source_entity": "Task",
+        "target_entity": "CostResult",
+        "source_id_template": "task:{biz_cost_result.task_id}",
+        "target_id_template": "cost-result:{biz_cost_result.id_or_hash}",
+        "source_table": "biz_cost_result",
+        "build_method": "_add_all_cost_results",
+        "edge_id_template": "biz_cost_result:{id_or_hash}",
+        "properties": {
+          "from_source_row": "all biz_cost_result columns",
+          "trace": [
+            "source_table",
+            "source_row_id",
+            "edge_id"
+          ]
+        },
+        "note": "This relation is materialized by current graph_builder.py but is not part of RelationType in core_relations.py."
+      },
+      {
+        "relation_type": "EVALUATES_ORDER",
+        "source_entity": "Task",
+        "target_entity": "Order",
+        "source_id_template": "task:{task_id}",
+        "target_id_template": "order:{order_code}",
+        "source_table": "biz_order",
+        "build_method": "_add_orders_and_demand_relations",
+        "edge_id_template": "task-order:{task_node_id}:{order_code}",
+        "properties": [
+          "source_table",
+          "order_code",
+          "edge_id"
+        ],
+        "scope": "only order headers in scoped_order_codes when scoped_order_codes is non-empty"
+      },
+      {
+        "relation_type": "DEMANDS_ITEM",
+        "source_entity": "Order",
+        "target_entity": "Item",
+        "source_id_template": "order:{biz_order.order_code}",
+        "target_id_template": "item:{biz_order.item_code}",
+        "source_table": "biz_order",
+        "build_method": "_add_orders_and_demand_relations",
+        "edge_id_template": "biz_order:{source_row_id}",
+        "properties": {
+          "from_source_row": "all biz_order columns",
+          "trace": [
+            "source_table",
+            "source_row_id",
+            "edge_id"
+          ]
+        },
+        "scope": "only order rows whose order_code is in scoped_order_codes when scoped_order_codes is non-empty"
+      },
+      {
+        "relation_type": "REQUIRES_MATERIAL",
+        "source_entity": "Item",
+        "target_entity": "Item",
+        "source_id_template": "item:{output_item_code}",
+        "target_id_template": "item:{input_item_code}",
+        "source_table": "biz_process_step_input",
+        "build_method": "_add_bom_relations",
+        "edge_id_template": "biz_process_step_input:{source_row_id}",
+        "source_query": "SELECT psi.*, p.item_code AS output_item_code, p.process_code, p.id AS process_id_ref FROM biz_process_step_input psi JOIN biz_process p ON p.id = psi.process_id ORDER BY p.item_code, psi.input_item_code",
+        "properties": {
+          "from_source_row": "all selected biz_process_step_input columns plus output_item_code, process_code, process_id_ref",
+          "trace": [
+            "source_table",
+            "source_row_id",
+            "edge_id"
+          ]
+        },
+        "scope": "only rows where output_item_code is in current item scope"
+      },
+      {
+        "relation_type": "CAN_BE_SUBSTITUTED_BY",
+        "source_entity": "Item",
+        "target_entity": "Item",
+        "source_id_template": "item:{biz_item_substitution.item_code}",
+        "target_id_template": "item:{biz_item_substitution.substitution_item_code}",
+        "source_table": "biz_item_substitution",
+        "build_method": "_add_substitution_relations",
+        "edge_id_template": "biz_item_substitution:{source_row_id}",
+        "properties": {
+          "from_source_row": "all biz_item_substitution columns",
+          "trace": [
+            "source_table",
+            "source_row_id",
+            "edge_id"
+          ]
+        },
+        "scope": "only rows where item_code is in current item scope"
+      },
+      {
+        "relation_type": "DELIVERS_ORDER",
+        "source_entity": "Task",
+        "target_entity": "Order",
+        "source_id_template": "task:{task_id}",
+        "target_id_template": "order:{biz_order_delivery_result.order_code}",
+        "source_table": "biz_order_delivery_result",
+        "build_method": "_add_delivery_relations",
+        "edge_id_template": "biz_order_delivery_result:task-order:{source_row_id}",
+        "properties": {
+          "from_source_row": "all biz_order_delivery_result columns",
+          "derived": {
+            "delivery_order_code": "biz_order_delivery_result.order_code",
+            "is_late": "delay_days > 0",
+            "delay_days": "max(0, ceil((delivery_day - Order.last_due_date) / one_day))"
+          },
+          "trace": [
+            "source_table",
+            "source_row_id",
+            "edge_id"
+          ]
+        },
+        "scope": "only built when delivery order_code exists in order_nodes"
+      },
+      {
+        "relation_type": "DELIVERED_ITEM",
+        "source_entity": "Order",
+        "target_entity": "Item",
+        "source_id_template": "order:{biz_order_delivery_result.order_code}",
+        "target_id_template": "item:{biz_order_delivery_result.item_code}",
+        "source_table": "biz_order_delivery_result",
+        "build_method": "_add_delivery_relations",
+        "edge_id_template": "biz_order_delivery_result:order-item:{source_row_id}",
+        "properties": {
+          "from_source_row": "all biz_order_delivery_result columns",
+          "derived": {
+            "delivery_order_code": "biz_order_delivery_result.order_code",
+            "is_late": "delay_days > 0",
+            "delay_days": "max(0, ceil((delivery_day - Order.last_due_date) / one_day))"
+          },
+          "trace": [
+            "source_table",
+            "source_row_id",
+            "edge_id"
+          ]
+        },
+        "scope": "only built when delivery order_code exists in order_nodes"
+      },
+      {
+        "relation_type": "DELIVERS_ITEM",
+        "source_entity": "Task",
+        "target_entity": "Item",
+        "source_id_template": "task:{task_id}",
+        "target_id_template": "item:{biz_order_delivery_result.item_code}",
+        "source_table": "biz_order_delivery_result",
+        "build_method": "_add_delivery_relations",
+        "edge_id_template": "biz_order_delivery_result:task-item:{source_row_id}",
+        "properties": {
+          "from_source_row": "all biz_order_delivery_result columns",
+          "derived": {
+            "delivery_order_code": "biz_order_delivery_result.order_code"
+          },
+          "trace": [
+            "source_table",
+            "source_row_id",
+            "edge_id"
+          ]
+        },
+        "scope": "built for every delivery row of requested task, even when order_code is not in order_nodes"
+      },
+      {
+        "relation_type": "PRODUCES_ON",
+        "source_entity": "Task",
+        "target_entity": "Machine",
+        "source_id_template": "task:{task_id}",
+        "target_id_template": "machine:{biz_machine_production_result.machine_code_or_unknown}",
+        "source_table": "biz_machine_production_result",
+        "build_method": "_add_production_relations",
+        "edge_id_template": "biz_machine_production_result:task-machine:{source_row_id}",
+        "properties": {
+          "from_source_row": "all biz_machine_production_result columns",
+          "derived": {
+            "produced_quantity": "amount",
+            "production_day": "day"
+          },
+          "trace": [
+            "source_table",
+            "source_row_id",
+            "edge_id"
+          ]
+        },
+        "fallbacks": {
+          "machine_code": "unknown-machine when source row machine_code is empty"
+        }
+      },
+      {
+        "relation_type": "PRODUCES_ITEM",
+        "source_entity": "Machine",
+        "target_entity": "Item",
+        "source_id_template": "machine:{biz_machine_production_result.machine_code_or_unknown}",
+        "target_id_template": "item:{biz_machine_production_result.item_code}",
+        "source_table": "biz_machine_production_result",
+        "build_method": "_add_production_relations",
+        "edge_id_template": "biz_machine_production_result:machine-item:{source_row_id}",
+        "properties": {
+          "from_source_row": "all biz_machine_production_result columns",
+          "derived": {
+            "produced_quantity": "amount",
+            "production_day": "day"
+          },
+          "trace": [
+            "source_table",
+            "source_row_id",
+            "edge_id"
+          ]
+        },
+        "fallbacks": {
+          "machine_code": "unknown-machine when source row machine_code is empty"
+        }
+      },
+      {
+        "relation_type": "USES_TOOL_IN_TASK",
+        "source_entity": "Machine",
+        "target_entity": "Tool",
+        "source_id_template": "machine:{biz_machine_production_result.machine_code_or_unknown}",
+        "target_id_template": "tool:{biz_machine_production_result.tool_code}",
+        "source_table": "biz_machine_production_result",
+        "build_method": "_add_production_relations",
+        "edge_id_template": "biz_machine_production_result:machine-tool:{source_row_id}",
+        "properties": {
+          "from_source_row": "all biz_machine_production_result columns",
+          "derived": {
+            "produced_quantity": "amount",
+            "production_day": "day"
+          },
+          "trace": [
+            "source_table",
+            "source_row_id",
+            "edge_id"
+          ]
+        },
+        "scope": "only built when tool_code is non-empty and not unknown-tool",
+        "fallbacks": {
+          "machine_code": "unknown-machine when source row machine_code is empty",
+          "tool_code": "unknown-tool when source row tool_code is empty"
+        }
+      },
+      {
+        "relation_type": "CAN_RUN_ON",
+        "source_entity": "Item",
+        "target_entity": "Machine",
+        "source_id_template": "item:{biz_item_machine_relation.item_code}",
+        "target_id_template": "machine:{biz_item_machine_relation.machine_code}",
+        "source_table": "biz_item_machine_relation",
+        "build_method": "_add_resources",
+        "edge_id_template": "biz_item_machine_relation:{source_row_id}",
+        "properties": {
+          "from_source_row": "all biz_item_machine_relation columns",
+          "derived": {
+            "yield_value": "yield"
+          },
+          "trace": [
+            "source_table",
+            "source_row_id",
+            "edge_id"
+          ]
+        },
+        "scope": "only rows where item_code is in current item scope"
+      },
+      {
+        "relation_type": "REQUIRES_TOOL",
+        "source_entity": "Item",
+        "target_entity": "Tool",
+        "source_id_template": "item:{biz_item_tool_relation.item_code}",
+        "target_id_template": "tool:{biz_item_tool_relation.tool_code}",
+        "source_table": "biz_item_tool_relation",
+        "build_method": "_add_resources",
+        "edge_id_template": "biz_item_tool_relation:{source_row_id}",
+        "properties": {
+          "from_source_row": "all biz_item_tool_relation columns",
+          "trace": [
+            "source_table",
+            "source_row_id",
+            "edge_id"
+          ]
+        },
+        "scope": "only rows where item_code is in current item scope"
+      },
+      {
+        "relation_type": "SUBSTITUTED_BY_IN_TASK",
+        "source_entity": "Item",
+        "target_entity": "Item",
+        "source_id_template": "item:{biz_item_substitution_result.item_code}",
+        "target_id_template": "item:{biz_item_substitution_result.substitute_item_code}",
+        "source_table": "biz_item_substitution_result",
+        "build_method": "_add_task_substitution_relations",
+        "edge_id_template": "biz_item_substitution_result:{source_row_id}",
+        "properties": {
+          "from_source_row": "all biz_item_substitution_result columns",
+          "derived_from_remark": [
+            "shortage_quantity",
+            "required_quantity",
+            "inventory_quantity",
+            "substitute_item_code",
+            "substitute_available_quantity",
+            "reason"
+          ],
+          "trace": [
+            "source_table",
+            "source_row_id",
+            "edge_id"
+          ]
+        },
+        "scope": "only rows for requested task_id and with both item_code and substitute_item_code"
+      },
+      {
+        "relation_type": "HAS_DELAY_COST_FOR",
+        "source_entity": "Task",
+        "target_entity": "Order",
+        "source_id_template": "task:{task_id}",
+        "target_id_template": "order:{biz_delay_cost.order_code}",
+        "source_table": "biz_delay_cost",
+        "build_method": "_add_delay_cost_relations",
+        "edge_id_template": "biz_delay_cost:{source_row_id}",
+        "source_query": "SELECT * FROM biz_delay_cost WHERE remark LIKE :task_marker ORDER BY order_code, id",
+        "properties": {
+          "from_source_row": "all biz_delay_cost columns",
+          "derived": {
+            "task_id": "requested task_id"
+          },
+          "trace": [
+            "source_table",
+            "source_row_id",
+            "edge_id"
+          ]
+        },
+        "scope": "only rows whose order_code exists in order_nodes",
+        "current_dirty_data_compatibility": "task association uses biz_delay_cost.remark LIKE '%{task_id}%'"
+      },
+      {
+        "relation_type": "HAS_LOG",
+        "source_entity": "Task",
+        "target_entity": "BusinessLog",
+        "source_id_template": "task:{task_id}",
+        "target_id_template": "business-log:{task_id}:{business_log.id_or_hash}",
+        "source_table": "business_log",
+        "build_method": "_add_logs",
+        "edge_id_template": "task:{task_id}|HAS_LOG|business-log:{task_id}:{id_or_hash}",
+        "properties": {},
+        "scope": "all business_log rows for requested task_id"
+      },
+      {
+        "relation_type": "MENTIONS_ITEM",
+        "source_entity": "BusinessLog",
+        "target_entity": "Item",
+        "source_id_template": "business-log:{task_id}:{business_log.id_or_hash}",
+        "target_id_template": "item:{item_code}",
+        "source_table": "business_log",
+        "build_method": "_add_logs",
+        "edge_id_template": "business-log:{task_id}:{id_or_hash}|MENTIONS_ITEM|item:{item_code}",
+        "properties": {},
+        "parser": {
+          "input_field": "business_log.log",
+          "rule": "create MENTIONS_ITEM when the item_code already in item scope is a substring of log text"
+        },
+        "scope": "only item codes already in item scope are tested against log text"
+      }
+    ],
+    "evidence_resources": [
+      {
+        "evidence_family": "task_cost",
+        "entity_or_relation": "Task",
+        "source_tables": [
+          "algorithm_task",
+          "biz_cost_result"
+        ],
+        "key_facts": [
+          "delay_cost",
+          "setup_cost",
+          "holding_cost",
+          "substitution_cost",
+          "production_cost",
+          "total_cost",
+          "cost_source_table",
+          "cost_source_row_id"
+        ],
+        "used_by_actions": [
+          "inspect_cost_profile",
+          "diagnose_cost_mapping"
+        ]
+      },
+      {
+        "evidence_family": "order_delay_cost",
+        "entity_or_relation": "HAS_DELAY_COST_FOR",
+        "source_tables": [
+          "biz_delay_cost"
+        ],
+        "key_facts": [
+          "order_code",
+          "backlog_cost",
+          "time",
+          "value",
+          "task_id",
+          "source_table",
+          "source_row_id"
+        ],
+        "used_by_actions": [
+          "list_delay_cost_orders",
+          "inspect_order_delay_cost"
+        ]
+      },
+      {
+        "evidence_family": "order_delivery",
+        "entity_or_relation": "DELIVERS_ORDER",
+        "source_tables": [
+          "biz_order_delivery_result",
+          "biz_order"
+        ],
+        "key_facts": [
+          "order_code",
+          "item_code",
+          "quantity",
+          "delivery_day",
+          "production_start_day",
+          "production_end_day",
+          "is_late",
+          "delay_days",
+          "last_due_date"
+        ],
+        "used_by_actions": [
+          "list_late_delivery_orders",
+          "inspect_order_deliveries",
+          "calculate_order_coverage_gap",
+          "diagnose_delivery_mapping"
+        ]
+      },
+      {
+        "evidence_family": "order_demand",
+        "entity_or_relation": "DEMANDS_ITEM",
+        "source_tables": [
+          "biz_order"
+        ],
+        "key_facts": [
+          "order_code",
+          "item_code",
+          "quantity",
+          "priority",
+          "last_due_date"
+        ],
+        "used_by_actions": [
+          "inspect_order_demand",
+          "rank_order_items"
+        ]
+      },
+      {
+        "evidence_family": "bom_material",
+        "entity_or_relation": "REQUIRES_MATERIAL",
+        "source_tables": [
+          "biz_process",
+          "biz_process_step_input"
+        ],
+        "key_facts": [
+          "output_item_code",
+          "input_item_code",
+          "quantity",
+          "process_code",
+          "process_id_ref"
+        ],
+        "used_by_actions": [
+          "inspect_item_bom_materials",
+          "calculate_bom_material_requirements",
+          "calculate_bom_material_shortage"
+        ]
+      },
+      {
+        "evidence_family": "substitution_master",
+        "entity_or_relation": "CAN_BE_SUBSTITUTED_BY",
+        "source_tables": [
+          "biz_item_substitution"
+        ],
+        "key_facts": [
+          "item_code",
+          "substitution_item_code"
+        ],
+        "used_by_actions": [
+          "inspect_item_substitutions"
+        ]
+      },
+      {
+        "evidence_family": "task_substitution",
+        "entity_or_relation": "SUBSTITUTED_BY_IN_TASK",
+        "source_tables": [
+          "biz_item_substitution_result"
+        ],
+        "key_facts": [
+          "task_id",
+          "item_code",
+          "substitute_item_code",
+          "quantity",
+          "remark",
+          "shortage_quantity",
+          "required_quantity",
+          "inventory_quantity",
+          "substitute_available_quantity"
+        ],
+        "used_by_actions": [
+          "list_task_substitution_relations",
+          "inspect_task_substitution_for_item"
+        ]
+      },
+      {
+        "evidence_family": "item_supply",
+        "entity_or_relation": "Item",
+        "source_tables": [
+          "biz_item",
+          "biz_inv",
+          "biz_machine_production_result"
+        ],
+        "key_facts": [
+          "item_code",
+          "inventory_quantity",
+          "inventory_rows",
+          "produced_quantity",
+          "production_day"
+        ],
+        "used_by_actions": [
+          "inspect_item_inventory",
+          "inspect_item_production"
+        ]
+      },
+      {
+        "evidence_family": "item_resource",
+        "entity_or_relation": "CAN_RUN_ON, REQUIRES_TOOL",
+        "source_tables": [
+          "biz_item_machine_relation",
+          "biz_item_tool_relation",
+          "biz_machine",
+          "biz_tool"
+        ],
+        "key_facts": [
+          "item_code",
+          "machine_code",
+          "tool_code",
+          "yield_value",
+          "capacity"
+        ],
+        "used_by_actions": [
+          "inspect_item_resources",
+          "inspect_machine_load",
+          "inspect_tool_availability"
+        ]
+      },
+      {
+        "evidence_family": "production_sequence",
+        "entity_or_relation": "PRODUCES_ON, PRODUCES_ITEM, USES_TOOL_IN_TASK",
+        "source_tables": [
+          "biz_machine_production_result"
+        ],
+        "key_facts": [
+          "task_id",
+          "item_code",
+          "machine_code",
+          "tool_code",
+          "amount",
+          "position",
+          "day",
+          "produced_quantity",
+          "production_day"
+        ],
+        "used_by_actions": [
+          "inspect_item_production",
+          "inspect_machine_production_sequence",
+          "inspect_machine_calendar",
+          "inspect_machine_item_switches",
+          "inspect_machine_tool_switches",
+          "inspect_tool_usage"
+        ]
+      },
+      {
+        "evidence_family": "business_log",
+        "entity_or_relation": "BusinessLog, HAS_LOG, MENTIONS_ITEM",
+        "source_tables": [
+          "business_log"
+        ],
+        "key_facts": [
+          "task_id",
+          "id",
+          "type",
+          "log",
+          "mentioned_item_code"
+        ],
+        "used_by_actions": [
+          "inspect_task_logs",
+          "inspect_item_logs",
+          "inspect_log_detail",
+          "jump_to_mentioned_entities"
+        ]
+      }
+    ],
+    "build_flow": [
+      {
+        "step": 1,
+        "method": "_add_task_and_cost_as_properties",
+        "outputs": [
+          "Task node"
+        ]
+      },
+      {
+        "step": 2,
+        "method": "_add_all_cost_results",
+        "outputs": [
+          "Task support nodes",
+          "CostResult support nodes",
+          "HAS_COST_RESULT edges"
+        ]
+      },
+      {
+        "step": 3,
+        "method": "_task_order_codes",
+        "outputs": [
+          "scoped_order_codes"
+        ]
+      },
+      {
+        "step": 4,
+        "method": "_add_orders_and_demand_relations",
+        "outputs": [
+          "Order nodes",
+          "EVALUATES_ORDER edges",
+          "Item seed nodes",
+          "DEMANDS_ITEM edges"
+        ]
+      },
+      {
+        "step": 5,
+        "method": "_add_bom_relations",
+        "outputs": [
+          "Item material nodes",
+          "REQUIRES_MATERIAL edges"
+        ]
+      },
+      {
+        "step": 6,
+        "method": "_add_substitution_relations",
+        "outputs": [
+          "Item substitute nodes",
+          "CAN_BE_SUBSTITUTED_BY edges"
+        ]
+      },
+      {
+        "step": 7,
+        "method": "_add_items_and_inventory_as_properties",
+        "outputs": [
+          "Item property enrichment",
+          "inventory aggregate properties"
+        ]
+      },
+      {
+        "step": 8,
+        "method": "_add_resources",
+        "outputs": [
+          "Machine nodes",
+          "Tool nodes",
+          "CAN_RUN_ON edges",
+          "REQUIRES_TOOL edges"
+        ]
+      },
+      {
+        "step": 9,
+        "method": "_add_delivery_relations",
+        "outputs": [
+          "DELIVERS_ORDER edges",
+          "DELIVERED_ITEM edges",
+          "DELIVERS_ITEM edges",
+          "delivery-derived late fields"
+        ]
+      },
+      {
+        "step": 10,
+        "method": "_add_production_relations",
+        "outputs": [
+          "Machine seed nodes",
+          "Tool seed nodes",
+          "PRODUCES_ON edges",
+          "PRODUCES_ITEM edges",
+          "USES_TOOL_IN_TASK edges"
+        ]
+      },
+      {
+        "step": 11,
+        "method": "_add_task_substitution_relations",
+        "outputs": [
+          "SUBSTITUTED_BY_IN_TASK edges",
+          "remark-derived shortage fields"
+        ]
+      },
+      {
+        "step": 12,
+        "method": "_add_delay_cost_relations",
+        "outputs": [
+          "HAS_DELAY_COST_FOR edges"
+        ]
+      },
+      {
+        "step": 13,
+        "method": "_add_logs",
+        "outputs": [
+          "BusinessLog nodes",
+          "HAS_LOG edges",
+          "MENTIONS_ITEM edges"
+        ]
+      }
+    ],
+    "future_usage_plan": {
+      "phase_1": "Keep this JSON as a structured resource ontology aligned with current graph_builder.py.",
+      "phase_2": "Add validation to compare this JSON against graph_builder.py outputs.",
+      "phase_3": "Refactor graph_builder.py into a resource-ontology-driven graph builder after mappings are stable."
+    }
+  }
+}

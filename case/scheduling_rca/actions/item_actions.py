@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .action_registry import register
@@ -28,6 +29,36 @@ def _resolve_order_codes(state: "RCAState", arguments: dict[str, Any]) -> list[s
             result.append(code)
             seen.add(code)
     return result
+
+
+def _append_unique_entity(entities: list[EntityRef], entity: EntityRef) -> None:
+    if all(existing.id != entity.id for existing in entities):
+        entities.append(entity)
+
+
+def _extract_resource_entities_from_text(text: str) -> list[EntityRef]:
+    entities: list[EntityRef] = []
+    for machine_code in re.findall(r"machine_\d+", text or ""):
+        _append_unique_entity(
+            entities,
+            entity_ref(EntityType.MACHINE, machine_code, summary={"evidence_source": "business_log"}),
+        )
+    for tool_code in re.findall(r"tool_\d+", text or ""):
+        _append_unique_entity(
+            entities,
+            entity_ref(EntityType.TOOL, tool_code, summary={"evidence_source": "business_log"}),
+        )
+    return entities
+
+
+def _resource_decision_hints(reason: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "hint_type": "candidate_next_branch",
+            "branches": ["machine_constraint", "tool_constraint", "process_or_setup_constraint"],
+            "reason": reason,
+        }
+    ]
 
 
 def inspect_item_inventory(state: "RCAState", current_entity: EntityRef, arguments: dict[str, Any]) -> ActionResult:
@@ -173,17 +204,21 @@ def calculate_bom_material_shortage(state: "RCAState", current_entity: EntityRef
         return _make_result(
             "calculate_bom_material_shortage",
             status="no_data",
-            observation="缺少 BOM 原料需求数据，无法计算短缺。请先执行 calculate_bom_material_requirements。",
+            observation="Missing BOM material requirement data. Run calculate_bom_material_requirements first.",
         )
 
     rows = executor._store.inspect_material_shortage(state.graph_id, state.task_id, material_requirements)  # type: ignore[attr-defined]
-
     shortage_rows = [r for r in rows if r.get("is_shortage")]
+
     evidence_list: list[EvidenceRef] = []
     for row in rows:
         evidence_list.append(evidence_ref(
             "summary",
-            f"物料 {row.get('material_item_code')}：需求={row.get('required_quantity')}, 库存={row.get('inventory_quantity')}, 替代={row.get('substitute_available_quantity')}, 产出={row.get('task_produced_quantity')}, 缺口={row.get('shortage_quantity')}",
+            (
+                f"Material {row.get('material_item_code')}: required={row.get('required_quantity')}, "
+                f"inventory={row.get('inventory_quantity')}, substitute={row.get('substitute_available_quantity')}, "
+                f"task_produced={row.get('task_produced_quantity')}, shortage={row.get('shortage_quantity')}"
+            ),
             evidence_id=f"evidence:shortage:{state.task_id}:{row.get('material_item_code')}",
             source="material_shortage",
             facts=dict(row),
@@ -194,24 +229,55 @@ def calculate_bom_material_shortage(state: "RCAState", current_entity: EntityRef
         anomaly_labels.append({
             "anomaly_type": "MaterialShortage",
             "severity": float(row.get("shortage_quantity", 0)),
-            "facts": {"material_item_code": row.get("material_item_code"), "shortage_quantity": row.get("shortage_quantity")},
+            "facts": {
+                "material_item_code": row.get("material_item_code"),
+                "shortage_quantity": row.get("shortage_quantity"),
+            },
         })
 
     if shortage_rows:
-        observation = f"发现 {len(shortage_rows)} 个原料短缺。" + "；".join(
-            f"{r.get('material_item_code')} 缺口={r.get('shortage_quantity')}" for r in shortage_rows[:5]
+        shortage_desc = "; ".join(
+            f"{r.get('material_item_code')} shortage={r.get('shortage_quantity')}"
+            for r in shortage_rows[:5]
         )
+        observation = f"Found {len(shortage_rows)} material shortage rows: {shortage_desc}."
+        followups = ["inspect_item_inventory", "inspect_item_substitutions", "inspect_task_substitution_for_item"]
+        hypotheses = [{
+            "hypothesis_type": "candidate_cause",
+            "cause_branch": "upstream_material_constraint",
+            "status": "supported",
+            "reason": "BOM material shortage was detected by material shortage calculation.",
+            "facts": {"shortage_count": len(shortage_rows)},
+        }]
+        decision_hints = [{
+            "hint_type": "stay_on_branch",
+            "branch": "upstream_material_constraint",
+            "suggested_actions": followups,
+            "reason": "Material shortage exists; verify substitution and inventory details before leaving this branch.",
+        }]
     else:
-        observation = "未发现原料短缺。"
+        checked = ", ".join(str(r.get("material_item_code")) for r in rows[:5] if r.get("material_item_code"))
+        observation = f"No BOM material shortage found for checked materials: {checked or 'none'}."
+        followups = ["inspect_item_production", "inspect_item_resources", "inspect_item_logs"]
+        hypotheses = [{
+            "hypothesis_type": "ruled_out_cause",
+            "cause_branch": "upstream_material_constraint",
+            "status": "ruled_out",
+            "reason": "BOM material demand is covered; continue with production/resource/tool branches.",
+        }]
+        decision_hints = _resource_decision_hints(
+            "Material shortage was not found, so production timing, machine capacity, tool usage, or setup constraints are higher-value next checks."
+        )
 
     return _make_result(
         "calculate_bom_material_shortage",
         observation=observation,
         evidence=evidence_list,
         anomaly_labels=anomaly_labels,
-        recommended_followups=["inspect_item_inventory", "inspect_item_substitutions"],
+        possible_hypotheses=hypotheses,
+        recommended_followups=followups,
+        decision_hints=decision_hints,
     )
-
 
 def inspect_item_substitutions(state: "RCAState", current_entity: EntityRef, arguments: dict[str, Any]) -> ActionResult:
     executor = arguments.get("_executor")
@@ -331,7 +397,11 @@ def inspect_item_production(state: "RCAState", current_entity: EntityRef, argume
         prod_qty = float(row.get("produced_quantity", 0))
         if m_code:
             machine_entities.append(entity_ref(EntityType.MACHINE, m_code,
-                summary={"produced_quantity": prod_qty}))
+                summary={
+                    "produced_quantity": prod_qty,
+                    "recommendation_score": prod_qty,
+                    "candidate_reason": "produced current item in this task",
+                }))
         evidence_list.append(evidence_ref(
             "edge",
             f"物料 {current_entity.key.get('item_code')} 在 {m_code} 产出 {prod_qty}",
@@ -350,7 +420,15 @@ def inspect_item_production(state: "RCAState", current_entity: EntityRef, argume
         new_entities=machine_entities,
         evidence=evidence_list,
         recommended_focus=machine_entities[:3],
-        recommended_followups=["inspect_item_resources", "inspect_machine_production_sequence"],
+        recommended_followups=["inspect_item_resources", "inspect_item_logs", "inspect_machine_production_sequence"],
+        decision_hints=[
+            {
+                "hint_type": "candidate_next_branch",
+                "branches": ["machine_constraint", "process_or_setup_constraint"],
+                "candidate_entities": [entity.id for entity in machine_entities[:3]],
+                "reason": "The current item has task production records; inspect producing machines for sequence, load, calendar, and switching evidence.",
+            }
+        ],
     )
 
 
@@ -368,8 +446,14 @@ def inspect_item_resources(state: "RCAState", current_entity: EntityRef, argumen
     machines = [m for m in (row.get("machines") or []) if m]
     tools = [t for t in (row.get("tools") or []) if t]
 
-    machine_entities = [entity_ref(EntityType.MACHINE, m) for m in machines]
-    tool_entities = [entity_ref(EntityType.TOOL, t) for t in tools]
+    machine_entities = [
+        entity_ref(EntityType.MACHINE, m, summary={"candidate_reason": "item can run on this machine"})
+        for m in machines
+    ]
+    tool_entities = [
+        entity_ref(EntityType.TOOL, t, summary={"candidate_reason": "item requires this tool"})
+        for t in tools
+    ]
 
     current_entity.summary["available_machines"] = machines
     current_entity.summary["available_tools"] = tools
@@ -387,7 +471,16 @@ def inspect_item_resources(state: "RCAState", current_entity: EntityRef, argumen
         observation=observation,
         new_entities=machine_entities + tool_entities,
         anomaly_labels=anomaly_labels,
-        recommended_focus=machine_entities[:3],
+        recommended_focus=(machine_entities[:3] + tool_entities[:3])[:5],
+        recommended_followups=["inspect_machine_production_sequence", "inspect_machine_load", "inspect_tool_usage", "inspect_tool_availability"],
+        decision_hints=[
+            {
+                "hint_type": "candidate_next_branch",
+                "branches": ["machine_constraint", "tool_constraint"],
+                "candidate_entities": [entity.id for entity in (machine_entities[:3] + tool_entities[:3])],
+                "reason": "The item has machine/tool bindings; jump to the most relevant resource entity to verify capacity, sequence, and usage.",
+            }
+        ],
     )
 
 
@@ -410,11 +503,21 @@ def inspect_item_logs(state: "RCAState", current_entity: EntityRef, arguments: d
 
     log_texts = [str(r.get("log", ""))[:100] for r in rows[:3]]
     observation = f"物料 {item_code} 相关日志（{len(rows)} 条）：{'；'.join(log_texts)}。"
+    resource_entities: list[EntityRef] = []
+    for row in rows:
+        for entity in _extract_resource_entities_from_text(str(row.get("log") or "")):
+            _append_unique_entity(resource_entities, entity)
 
     return _make_result(
         "inspect_item_logs",
         observation=observation,
+        new_entities=resource_entities,
         evidence=evidence_list,
+        recommended_focus=resource_entities[:5],
+        recommended_followups=["inspect_machine_production_sequence", "inspect_machine_load", "inspect_machine_tool_switches", "inspect_tool_usage"],
+        decision_hints=_resource_decision_hints(
+            "Business logs mention machine/tool entities. Treat them as candidate focus entities and verify them with machine/tool actions."
+        ) if resource_entities else [],
     )
 
 
@@ -429,3 +532,4 @@ register("inspect_task_substitution_for_item", inspect_task_substitution_for_ite
 register("inspect_item_production", inspect_item_production)
 register("inspect_item_resources", inspect_item_resources)
 register("inspect_item_logs", inspect_item_logs)
+

@@ -43,6 +43,21 @@ class Neo4jGraphStore:
         with self.driver.session() as session:
             session.run("MATCH (n:GraphNode {graph_id: $graph_id}) DETACH DELETE n", graph_id=graph_id)
 
+    def clear_graphs_by_prefix(self, graph_id_prefix: str) -> None:
+        with self.driver.session() as session:
+            session.run(
+                """
+                MATCH (n:GraphNode)
+                WHERE n.graph_id STARTS WITH $graph_id_prefix
+                DETACH DELETE n
+                """,
+                graph_id_prefix=graph_id_prefix,
+            )
+
+    def clear_all_entities(self) -> None:
+        with self.driver.session() as session:
+            session.run("MATCH (n) DETACH DELETE n")
+
     def write_graph(self, graph_id: str, nodes: list[GraphNode], edges: list[GraphEdge]) -> None:
         self.ensure_schema()
         self.clear_graph(graph_id)

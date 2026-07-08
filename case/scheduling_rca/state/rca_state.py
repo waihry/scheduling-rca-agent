@@ -20,6 +20,8 @@ class RCAState(BaseModel):
     task_id: int | None = None
     question: str
     question_intent: str | None = None
+    answer_goal: dict[str, Any] = Field(default_factory=dict)
+    cause_tree: dict[str, Any] = Field(default_factory=dict)
     graph_id: str | None = None
 
     current_entity: EntityRef | None = None
@@ -51,6 +53,8 @@ class RCAState(BaseModel):
     active_order_ids: list[str] = Field(default_factory=list)
     material_requirements: list[dict[str, Any]] = Field(default_factory=list)
     executed_action_keys: set[str] = Field(default_factory=set)
+    repeat_block_count: int = 0
+    last_repeat_action_key: str | None = None
 
     # 最近 observation，用于限制上下文
     recent_observations: list[str] = Field(default_factory=list)

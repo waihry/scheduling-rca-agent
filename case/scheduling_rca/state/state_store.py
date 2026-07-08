@@ -71,6 +71,8 @@ def apply_action_result(state: RCAState, result: ActionResult) -> RCAState:
     # 异常标签
     for label in result.anomaly_labels:
         state.hypotheses.append(label)
+    for hypothesis in result.possible_hypotheses:
+        state.hypotheses.append(hypothesis)
 
     # 推理步骤
     step = ReasoningStep(

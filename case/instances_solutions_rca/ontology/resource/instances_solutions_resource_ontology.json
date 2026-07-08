@@ -1,0 +1,888 @@
+{
+  "resource_ontology": {
+    "name": "instances_solutions_resource_ontology",
+    "version": "0.1.0",
+    "status": "documentation_only",
+    "runtime_consumed": false,
+    "case": "instances_solutions_rca",
+    "source_format": "json",
+    "data_root": "data/Instances_Solutions",
+    "input_file_template": "input_bp_{instance_id}.json",
+    "output_file_template": "output_bp_{instance_id}.json",
+    "graph": {
+      "graph_id_template": "instances-scheduling:{instance_id}:all",
+      "node_namespace": "isr:{instance_id}",
+      "node_id_templates": {
+        "Task": "isr:{instance_id}:task:{instance_id}",
+        "Order": "isr:{instance_id}:order:{order_id}",
+        "Item": "isr:{instance_id}:item:{item_code}",
+        "Machine": "isr:{instance_id}:machine:{machine_code}",
+        "Tool": "isr:{instance_id}:tool:{tool_code}",
+        "ScheduleBatch": "isr:{instance_id}:schedule-batch:{schedule_id}",
+        "DeliveryTrace": "isr:{instance_id}:delivery-trace:{trace_index}",
+        "CostSummary": "isr:{instance_id}:cost-summary:{instance_id}",
+        "ProductionGuidance": "isr:{instance_id}:production-guidance:{order_id}",
+        "InventoryRecord": "isr:{instance_id}:inventory:{item_code}",
+        "ExpiredRecord": "isr:{instance_id}:expired:{item_code}"
+      },
+      "isolation_rule": "All node IDs include instance_id so K001541 and K001542 cannot collide with each other or with the SQLite demo graph."
+    },
+    "global_conventions": {
+      "period_index": "Integer period index in [0, period_num - 1].",
+      "machine_code_rule": "machine_{machine_id} for output schedule rows; input resource_list.name is already machine_x.",
+      "item_code_rule": "item_{product_id} for output schedule and delivery rows; input item_list.item_code is already item_x.",
+      "tool_code_rule": "tool_{mould_id} for output schedule rows; input aux_tool_list.id is already tool_x.",
+      "order_id_rule": "Create compact order IDs by iterating input.item_list in order, iterating each demand_list in order, and incrementing order_id only when quantity > 0. This aligns with output.order_delivery_days, output.delivery_batch_trace, and output.demand_production_guidance.",
+      "cost_value_rule": "Cost objects may be scalar-like objects with value/time_value/machine_value. Preserve raw object first; extract value only when a simple numeric scalar is needed."
+    },
+    "entities": [
+      {
+        "entity_type": "Task",
+        "description": "One scheduling instance/run.",
+        "source": {
+          "json_path": "$",
+          "files": [
+            "input_bp_{instance_id}.json",
+            "output_bp_{instance_id}.json"
+          ]
+        },
+        "id_template": "isr:{instance_id}:task:{instance_id}",
+        "label_template": "Instance {instance_id}",
+        "properties": [
+          {
+            "name": "instance_id",
+            "source": "filename"
+          },
+          {
+            "name": "period_num",
+            "source": "input.period_num"
+          },
+          {
+            "name": "success",
+            "source": "output.success"
+          },
+          {
+            "name": "message",
+            "source": "output.message"
+          },
+          {
+            "name": "generated_at",
+            "source": "output.generated_at"
+          },
+          {
+            "name": "version",
+            "source": "output.version"
+          },
+          {
+            "name": "metadata",
+            "source": "output.metadata"
+          },
+          {
+            "name": "global_config",
+            "source": "output.global_config"
+          },
+          {
+            "name": "production_param",
+            "source": "input.production_param"
+          }
+        ]
+      },
+      {
+        "entity_type": "Order",
+        "description": "A positive demand row from input.item_list[*].demand_list[*].",
+        "source": {
+          "json_path": "input.item_list[*].demand_list[*]",
+          "filter": "quantity > 0"
+        },
+        "id_template": "isr:{instance_id}:order:{order_id}",
+        "key_fields": [
+          "instance_id",
+          "order_id"
+        ],
+        "derived_fields": [
+          {
+            "name": "order_id",
+            "rule": "compact positive-demand sequence number"
+          },
+          {
+            "name": "item_code",
+            "rule": "parent item.item_code"
+          },
+          {
+            "name": "due_period",
+            "rule": "demand.end_time"
+          },
+          {
+            "name": "quantity",
+            "rule": "demand.quantity"
+          },
+          {
+            "name": "delivery_period",
+            "rule": "output.order_delivery_days[str(order_id)] if present"
+          },
+          {
+            "name": "is_late",
+            "rule": "delivery_period > due_period when delivery_period exists"
+          },
+          {
+            "name": "delay_periods",
+            "rule": "max(0, delivery_period - due_period) when delivery_period exists"
+          },
+          {
+            "name": "is_unfulfilled",
+            "rule": "order_id missing from output.order_delivery_days"
+          }
+        ],
+        "properties": [
+          "order_id",
+          "item_code",
+          "due_period",
+          "quantity",
+          "delivery_period",
+          "is_late",
+          "delay_periods",
+          "is_unfulfilled",
+          "allow_backlog",
+          "backlog_cost",
+          "priority"
+        ],
+        "property_sources": {
+          "allow_backlog": "parent item.allow_backlog",
+          "backlog_cost": "parent item.backlog_cost",
+          "priority": "not present in current JSON; reserved for future input"
+        }
+      },
+      {
+        "entity_type": "Item",
+        "description": "Material or product from input.item_list.",
+        "source": {
+          "json_path": "input.item_list[*]",
+          "key": "item_code"
+        },
+        "id_template": "isr:{instance_id}:item:{item_code}",
+        "properties": [
+          "item_code",
+          "product_type",
+          "is_phantom",
+          "lead_time",
+          "initial_inv",
+          "initial_inv_expire",
+          "inv_param",
+          "allow_backlog",
+          "backlog_cost",
+          "holding_cost",
+          "expire_cost",
+          "expiration_time",
+          "production_cost",
+          "setup_cost",
+          "machine_setup_cost",
+          "setup_time",
+          "production_time",
+          "necessary_tools",
+          "require_integer_produce",
+          "min_produce_amount"
+        ]
+      },
+      {
+        "entity_type": "Machine",
+        "description": "Production resource from input.resource_list.",
+        "source": {
+          "json_path": "input.resource_list[*]",
+          "key": "name"
+        },
+        "id_template": "isr:{instance_id}:machine:{name}",
+        "normalized_key": {
+          "machine_code": "name"
+        },
+        "properties": [
+          "name",
+          "shift_list"
+        ],
+        "derived_properties": [
+          {
+            "name": "capacity",
+            "rule": "shift_list[0].capacity when present"
+          },
+          {
+            "name": "extra_capacity",
+            "rule": "shift_list[0].extra_capacity when present"
+          },
+          {
+            "name": "shift_cost",
+            "rule": "shift_list[0].shift_cost when present"
+          },
+          {
+            "name": "extra_capacity_cost",
+            "rule": "shift_list[0].extra_capacity_cost when present"
+          }
+        ]
+      },
+      {
+        "entity_type": "Tool",
+        "description": "Auxiliary tool / mould from input.aux_tool_list.",
+        "source": {
+          "json_path": "input.aux_tool_list[*]",
+          "key": "id"
+        },
+        "id_template": "isr:{instance_id}:tool:{id}",
+        "normalized_key": {
+          "tool_code": "id"
+        },
+        "properties": [
+          "id",
+          "capacity",
+          "available_machines"
+        ]
+      },
+      {
+        "entity_type": "ScheduleBatch",
+        "description": "One production job from output.days_machines_schedules.",
+        "source": {
+          "json_path": "output.days_machines_schedules[*][*][*]",
+          "key": "schedule_id"
+        },
+        "id_template": "isr:{instance_id}:schedule-batch:{schedule_id}",
+        "properties": [
+          "schedule_id",
+          "day",
+          "machine_id",
+          "product_id",
+          "amount",
+          "position",
+          "mould_id",
+          "changeover_flag",
+          "debug_changeover_flag",
+          "consumed_materials_batches",
+          "substitution_materials_lists",
+          "is_cross_day"
+        ],
+        "derived_fields": [
+          {
+            "name": "machine_code",
+            "rule": "machine_{machine_id}"
+          },
+          {
+            "name": "item_code",
+            "rule": "item_{product_id}"
+          },
+          {
+            "name": "tool_codes",
+            "rule": "mould_id list mapped to tool_{id}"
+          }
+        ]
+      },
+      {
+        "entity_type": "DeliveryTrace",
+        "description": "One delivery trace row linking an order to a production batch and item.",
+        "source": {
+          "json_path": "output.delivery_batch_trace[*]",
+          "key": "trace_index"
+        },
+        "id_template": "isr:{instance_id}:delivery-trace:{trace_index}",
+        "properties": [
+          "trace_index",
+          "batch_id",
+          "delivery_day",
+          "order_id",
+          "product_id",
+          "quantity"
+        ],
+        "derived_fields": [
+          {
+            "name": "item_code",
+            "rule": "item_{product_id}"
+          },
+          {
+            "name": "order_node_id",
+            "rule": "isr:{instance_id}:order:{order_id}"
+          },
+          {
+            "name": "schedule_batch_node_id",
+            "rule": "isr:{instance_id}:schedule-batch:{batch_id}; only link when a ScheduleBatch with this ID exists"
+          }
+        ]
+      },
+      {
+        "entity_type": "CostSummary",
+        "description": "Run-level cost summary from output.cost_summary.",
+        "source": {
+          "json_path": "output.cost_summary"
+        },
+        "id_template": "isr:{instance_id}:cost-summary:{instance_id}",
+        "properties": [
+          "delay_cost",
+          "expiry_cost",
+          "holding_cost",
+          "production_cost",
+          "safe_holding_cost",
+          "setup_cost",
+          "shift_cost",
+          "substitution_cost",
+          "total_cost",
+          "total_cost_with_shift"
+        ]
+      },
+      {
+        "entity_type": "ProductionGuidance",
+        "description": "Order-level production start/end guidance from output.demand_production_guidance.",
+        "source": {
+          "json_path": "output.demand_production_guidance[*]",
+          "key": "order_id"
+        },
+        "id_template": "isr:{instance_id}:production-guidance:{order_id}",
+        "properties": [
+          "order_id",
+          "production_start_day",
+          "production_end_day"
+        ]
+      },
+      {
+        "entity_type": "InventoryRecord",
+        "description": "Per-item inventory sequence from output.actual_inventory_record.",
+        "source": {
+          "json_path": "output.actual_inventory_record.*"
+        },
+        "id_template": "isr:{instance_id}:inventory:{item_code}",
+        "properties": [
+          "item_code",
+          "period_values"
+        ],
+        "construction_rule": "Each object key is an item numeric ID. Normalize to item_{key}."
+      },
+      {
+        "entity_type": "ExpiredRecord",
+        "description": "Per-item expired amount sequence from output.expired_amount_record.",
+        "source": {
+          "json_path": "output.expired_amount_record.*"
+        },
+        "id_template": "isr:{instance_id}:expired:{item_code}",
+        "properties": [
+          "item_code",
+          "period_values"
+        ],
+        "construction_rule": "Each object key is an item numeric ID. Normalize to item_{key}."
+      }
+    ],
+    "relations": [
+      {
+        "relation_type": "HAS_ORDER",
+        "source_entity": "Task",
+        "target_entity": "Order",
+        "source_id_template": "isr:{instance_id}:task:{instance_id}",
+        "target_id_template": "isr:{instance_id}:order:{order_id}",
+        "source": "derived from positive demand orders",
+        "properties": [
+          "order_id",
+          "due_period",
+          "quantity"
+        ]
+      },
+      {
+        "relation_type": "DEMANDS_ITEM",
+        "source_entity": "Order",
+        "target_entity": "Item",
+        "source_id_template": "isr:{instance_id}:order:{order_id}",
+        "target_id_template": "isr:{instance_id}:item:{item_code}",
+        "source": "input.item_list[*].demand_list[*] where quantity > 0",
+        "properties": [
+          "quantity",
+          "due_period"
+        ]
+      },
+      {
+        "relation_type": "REQUIRES_MATERIAL",
+        "source_entity": "Item",
+        "target_entity": "Item",
+        "source_id_template": "isr:{instance_id}:item:{bom_map.item_code}",
+        "target_id_template": "isr:{instance_id}:item:{predecessor.id}",
+        "source": "input.bom_list[*].bom_map[*].predecessor_list[*]",
+        "properties": [
+          {
+            "name": "quantity",
+            "source": "predecessor.value"
+          },
+          {
+            "name": "bom_id",
+            "source": "bom_list[*].bom_id"
+          }
+        ]
+      },
+      {
+        "relation_type": "CAN_RUN_ON",
+        "source_entity": "Item",
+        "target_entity": "Machine",
+        "source_id_template": "isr:{instance_id}:item:{item_code}",
+        "target_id_template": "isr:{instance_id}:machine:{production_time.id}",
+        "source": "input.item_list[*].production_time[*]",
+        "properties": [
+          {
+            "name": "production_time",
+            "source": "production_time.value"
+          }
+        ]
+      },
+      {
+        "relation_type": "REQUIRES_TOOL",
+        "source_entity": "Item",
+        "target_entity": "Tool",
+        "source_id_template": "isr:{instance_id}:item:{item_code}",
+        "target_id_template": "isr:{instance_id}:tool:{tool_code}",
+        "source": "input.item_list[*].necessary_tools[group_index][tool_index]",
+        "properties": [
+          "tool_group_index",
+          "tool_index"
+        ]
+      },
+      {
+        "relation_type": "TOOL_AVAILABLE_ON",
+        "source_entity": "Tool",
+        "target_entity": "Machine",
+        "source_id_template": "isr:{instance_id}:tool:{tool.id}",
+        "target_id_template": "isr:{instance_id}:machine:{available_machine}",
+        "source": "input.aux_tool_list[*].available_machines[*]",
+        "properties": []
+      },
+      {
+        "relation_type": "HAS_COST_SUMMARY",
+        "source_entity": "Task",
+        "target_entity": "CostSummary",
+        "source_id_template": "isr:{instance_id}:task:{instance_id}",
+        "target_id_template": "isr:{instance_id}:cost-summary:{instance_id}",
+        "source": "output.cost_summary",
+        "properties": []
+      },
+      {
+        "relation_type": "HAS_SCHEDULE_BATCH",
+        "source_entity": "Task",
+        "target_entity": "ScheduleBatch",
+        "source_id_template": "isr:{instance_id}:task:{instance_id}",
+        "target_id_template": "isr:{instance_id}:schedule-batch:{schedule_id}",
+        "source": "output.days_machines_schedules[*][*][*]",
+        "properties": [
+          "day",
+          "position"
+        ]
+      },
+      {
+        "relation_type": "RUNS_ON",
+        "source_entity": "ScheduleBatch",
+        "target_entity": "Machine",
+        "source_id_template": "isr:{instance_id}:schedule-batch:{schedule_id}",
+        "target_id_template": "isr:{instance_id}:machine:machine_{machine_id}",
+        "source": "output.days_machines_schedules[*][*][*]",
+        "properties": [
+          "day",
+          "position"
+        ]
+      },
+      {
+        "relation_type": "PRODUCES_ITEM",
+        "source_entity": "ScheduleBatch",
+        "target_entity": "Item",
+        "source_id_template": "isr:{instance_id}:schedule-batch:{schedule_id}",
+        "target_id_template": "isr:{instance_id}:item:item_{product_id}",
+        "source": "output.days_machines_schedules[*][*][*]",
+        "properties": [
+          "amount",
+          "day",
+          "position",
+          "changeover_flag",
+          "is_cross_day"
+        ]
+      },
+      {
+        "relation_type": "USES_TOOL",
+        "source_entity": "ScheduleBatch",
+        "target_entity": "Tool",
+        "source_id_template": "isr:{instance_id}:schedule-batch:{schedule_id}",
+        "target_id_template": "isr:{instance_id}:tool:tool_{mould_id}",
+        "source": "output.days_machines_schedules[*][*][*].mould_id[*]",
+        "properties": [
+          "day",
+          "position"
+        ]
+      },
+      {
+        "relation_type": "HAS_DELIVERY_TRACE",
+        "source_entity": "Task",
+        "target_entity": "DeliveryTrace",
+        "source_id_template": "isr:{instance_id}:task:{instance_id}",
+        "target_id_template": "isr:{instance_id}:delivery-trace:{trace_index}",
+        "source": "output.delivery_batch_trace[*]",
+        "properties": []
+      },
+      {
+        "relation_type": "DELIVERS_ORDER",
+        "source_entity": "DeliveryTrace",
+        "target_entity": "Order",
+        "source_id_template": "isr:{instance_id}:delivery-trace:{trace_index}",
+        "target_id_template": "isr:{instance_id}:order:{order_id}",
+        "source": "output.delivery_batch_trace[*]",
+        "properties": [
+          "quantity",
+          "delivery_day"
+        ]
+      },
+      {
+        "relation_type": "DELIVERS_ITEM",
+        "source_entity": "DeliveryTrace",
+        "target_entity": "Item",
+        "source_id_template": "isr:{instance_id}:delivery-trace:{trace_index}",
+        "target_id_template": "isr:{instance_id}:item:item_{product_id}",
+        "source": "output.delivery_batch_trace[*]",
+        "properties": [
+          "quantity",
+          "delivery_day"
+        ]
+      },
+      {
+        "relation_type": "FROM_SCHEDULE_BATCH",
+        "source_entity": "DeliveryTrace",
+        "target_entity": "ScheduleBatch",
+        "source_id_template": "isr:{instance_id}:delivery-trace:{trace_index}",
+        "target_id_template": "isr:{instance_id}:schedule-batch:{batch_id}",
+        "source": "output.delivery_batch_trace[*]",
+        "properties": [
+          "quantity",
+          "delivery_day"
+        ],
+        "validation_rule": "Only create this edge when batch_id matches an existing ScheduleBatch.schedule_id."
+      },
+      {
+        "relation_type": "HAS_PRODUCTION_GUIDANCE",
+        "source_entity": "Order",
+        "target_entity": "ProductionGuidance",
+        "source_id_template": "isr:{instance_id}:order:{order_id}",
+        "target_id_template": "isr:{instance_id}:production-guidance:{order_id}",
+        "source": "output.demand_production_guidance[*]",
+        "properties": [
+          "production_start_day",
+          "production_end_day"
+        ]
+      },
+      {
+        "relation_type": "HAS_INVENTORY_RECORD",
+        "source_entity": "Item",
+        "target_entity": "InventoryRecord",
+        "source_id_template": "isr:{instance_id}:item:{item_code}",
+        "target_id_template": "isr:{instance_id}:inventory:{item_code}",
+        "source": "output.actual_inventory_record",
+        "properties": []
+      },
+      {
+        "relation_type": "HAS_EXPIRED_RECORD",
+        "source_entity": "Item",
+        "target_entity": "ExpiredRecord",
+        "source_id_template": "isr:{instance_id}:item:{item_code}",
+        "target_id_template": "isr:{instance_id}:expired:{item_code}",
+        "source": "output.expired_amount_record",
+        "properties": []
+      }
+    ],
+    "derived_fact_rules": [
+      {
+        "name": "order_delivery_period",
+        "target_entity": "Order",
+        "rule": "output.order_delivery_days[str(order_id)]"
+      },
+      {
+        "name": "order_is_late",
+        "target_entity": "Order",
+        "rule": "delivery_period > due_period"
+      },
+      {
+        "name": "order_delay_periods",
+        "target_entity": "Order",
+        "rule": "max(0, delivery_period - due_period)"
+      },
+      {
+        "name": "order_is_unfulfilled",
+        "target_entity": "Order",
+        "rule": "order_id not in output.order_delivery_days"
+      },
+      {
+        "name": "schedule_batch_machine_code",
+        "target_entity": "ScheduleBatch",
+        "rule": "machine_{machine_id}"
+      },
+      {
+        "name": "schedule_batch_item_code",
+        "target_entity": "ScheduleBatch",
+        "rule": "item_{product_id}"
+      },
+      {
+        "name": "schedule_batch_tool_codes",
+        "target_entity": "ScheduleBatch",
+        "rule": "map mould_id list to tool_{id}"
+      }
+    ],
+    "evidence_resources": [
+      {
+        "evidence_family": "cost_summary",
+        "source_entity": "CostSummary",
+        "key_facts": [
+          "delay_cost",
+          "expiry_cost",
+          "holding_cost",
+          "setup_cost",
+          "shift_cost",
+          "substitution_cost",
+          "total_cost",
+          "total_cost_with_shift"
+        ]
+      },
+      {
+        "evidence_family": "order_delivery",
+        "source_entities": [
+          "Order",
+          "DeliveryTrace"
+        ],
+        "key_facts": [
+          "order_id",
+          "item_code",
+          "quantity",
+          "due_period",
+          "delivery_period",
+          "is_late",
+          "delay_periods",
+          "is_unfulfilled",
+          "delivery_trace.quantity",
+          "delivery_trace.delivery_day",
+          "delivery_trace.batch_id"
+        ]
+      },
+      {
+        "evidence_family": "production_timing",
+        "source_entities": [
+          "Order",
+          "ProductionGuidance",
+          "ScheduleBatch"
+        ],
+        "key_facts": [
+          "production_start_day",
+          "production_end_day",
+          "schedule_batch.day",
+          "schedule_batch.position",
+          "schedule_batch.amount"
+        ]
+      },
+      {
+        "evidence_family": "machine_capacity_and_sequence",
+        "source_entities": [
+          "Machine",
+          "ScheduleBatch"
+        ],
+        "key_facts": [
+          "machine_code",
+          "capacity",
+          "extra_capacity",
+          "day",
+          "position",
+          "amount",
+          "changeover_flag",
+          "is_cross_day"
+        ]
+      },
+      {
+        "evidence_family": "tool_usage",
+        "source_entities": [
+          "Tool",
+          "ScheduleBatch"
+        ],
+        "key_facts": [
+          "tool_code",
+          "capacity",
+          "available_machines",
+          "mould_id",
+          "day",
+          "position"
+        ]
+      },
+      {
+        "evidence_family": "bom_and_material",
+        "source_entities": [
+          "Item",
+          "ScheduleBatch"
+        ],
+        "key_facts": [
+          "REQUIRES_MATERIAL.quantity",
+          "consumed_materials_batches",
+          "substitution_materials_lists",
+          "substitution_log"
+        ]
+      },
+      {
+        "evidence_family": "inventory_and_expiry",
+        "source_entities": [
+          "InventoryRecord",
+          "ExpiredRecord",
+          "Item"
+        ],
+        "key_facts": [
+          "actual_inventory_record.period_values",
+          "expired_amount_record.period_values",
+          "holding_cost",
+          "expire_cost",
+          "expiration_time"
+        ]
+      }
+    ],
+    "build_flow": [
+      {
+        "step": 1,
+        "name": "load_instance_json",
+        "inputs": [
+          "input_bp_{instance_id}.json",
+          "output_bp_{instance_id}.json"
+        ],
+        "outputs": [
+          "raw input object",
+          "raw output object"
+        ]
+      },
+      {
+        "step": 2,
+        "name": "create_task",
+        "outputs": [
+          "Task",
+          "Task properties from input period_num/production_param and output metadata/cost status"
+        ]
+      },
+      {
+        "step": 3,
+        "name": "create_items",
+        "source": "input.item_list[*]",
+        "outputs": [
+          "Item"
+        ]
+      },
+      {
+        "step": 4,
+        "name": "create_orders_from_positive_demands",
+        "source": "input.item_list[*].demand_list[*] where quantity > 0",
+        "outputs": [
+          "Order",
+          "HAS_ORDER",
+          "DEMANDS_ITEM"
+        ],
+        "critical_alignment_rule": "order_id is compact positive-demand sequence number"
+      },
+      {
+        "step": 5,
+        "name": "create_machines",
+        "source": "input.resource_list[*]",
+        "outputs": [
+          "Machine"
+        ]
+      },
+      {
+        "step": 6,
+        "name": "create_tools",
+        "source": "input.aux_tool_list[*]",
+        "outputs": [
+          "Tool",
+          "TOOL_AVAILABLE_ON"
+        ]
+      },
+      {
+        "step": 7,
+        "name": "create_input_constraints",
+        "sources": [
+          "input.bom_list[*].bom_map[*]",
+          "input.item_list[*].production_time[*]",
+          "input.item_list[*].necessary_tools"
+        ],
+        "outputs": [
+          "REQUIRES_MATERIAL",
+          "CAN_RUN_ON",
+          "REQUIRES_TOOL"
+        ]
+      },
+      {
+        "step": 8,
+        "name": "create_cost_summary",
+        "source": "output.cost_summary",
+        "outputs": [
+          "CostSummary",
+          "HAS_COST_SUMMARY"
+        ]
+      },
+      {
+        "step": 9,
+        "name": "create_schedule_batches",
+        "source": "output.days_machines_schedules[*][*][*]",
+        "outputs": [
+          "ScheduleBatch",
+          "HAS_SCHEDULE_BATCH",
+          "RUNS_ON",
+          "PRODUCES_ITEM",
+          "USES_TOOL"
+        ]
+      },
+      {
+        "step": 10,
+        "name": "create_delivery_traces",
+        "source": "output.delivery_batch_trace[*]",
+        "outputs": [
+          "DeliveryTrace",
+          "HAS_DELIVERY_TRACE",
+          "DELIVERS_ORDER",
+          "DELIVERS_ITEM",
+          "FROM_SCHEDULE_BATCH when batch_id matches schedule_id"
+        ]
+      },
+      {
+        "step": 11,
+        "name": "enrich_orders_with_delivery_days",
+        "source": "output.order_delivery_days",
+        "outputs": [
+          "Order.delivery_period",
+          "Order.is_late",
+          "Order.delay_periods",
+          "Order.is_unfulfilled"
+        ]
+      },
+      {
+        "step": 12,
+        "name": "create_production_guidance",
+        "source": "output.demand_production_guidance[*]",
+        "outputs": [
+          "ProductionGuidance",
+          "HAS_PRODUCTION_GUIDANCE"
+        ]
+      },
+      {
+        "step": 13,
+        "name": "create_inventory_and_expiry_records",
+        "sources": [
+          "output.actual_inventory_record",
+          "output.expired_amount_record"
+        ],
+        "outputs": [
+          "InventoryRecord",
+          "ExpiredRecord",
+          "HAS_INVENTORY_RECORD",
+          "HAS_EXPIRED_RECORD"
+        ]
+      }
+    ],
+    "first_phase_recommended_subset": {
+      "entities": [
+        "Task",
+        "Order",
+        "Item",
+        "Machine",
+        "Tool",
+        "ScheduleBatch",
+        "DeliveryTrace",
+        "CostSummary",
+        "ProductionGuidance"
+      ],
+      "exclude_initially": [
+        "InventoryRecord",
+        "ExpiredRecord"
+      ],
+      "reason": "Inventory and expiry records can create many nodes. They can be stored as Item properties first, then promoted to nodes if RCA requires period-level inventory reasoning."
+    }
+  }
+}

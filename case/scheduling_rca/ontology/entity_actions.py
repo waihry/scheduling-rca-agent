@@ -18,7 +18,6 @@ ENTITY_ACTIONS: dict[str, list[str]] = {
         "list_late_delivery_orders",
         "list_uncovered_orders",
         "list_task_delivery_relations",
-        "list_task_production_relations",
         "list_task_substitution_relations",
         "inspect_task_logs",
         "diagnose_task_data_presence",

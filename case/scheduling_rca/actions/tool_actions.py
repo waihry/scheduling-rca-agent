@@ -50,7 +50,14 @@ def inspect_tool_usage(state: "RCAState", current_entity: EntityRef, arguments: 
         observation=observation,
         evidence=evidence_list,
         new_entities=machine_entities[:3],
+        recommended_focus=machine_entities[:3],
         recommended_followups=["inspect_tool_availability"],
+        decision_hints=[{
+            "hint_type": "branch_signal",
+            "branch": "tool_constraint",
+            "signal": "tool_usage_found",
+            "reason": "Tool usage was found in the current task; inspect availability/capacity before synthesizing tool conclusions.",
+        }],
     )
 
 
@@ -89,6 +96,12 @@ def inspect_tool_availability(state: "RCAState", current_entity: EntityRef, argu
         observation=observation,
         evidence=evidence_list,
         anomaly_labels=anomaly_labels,
+        decision_hints=[{
+            "hint_type": "branch_signal",
+            "branch": "tool_constraint",
+            "signal": "tool_capacity_constraint" if ratio > 0.85 else "tool_availability_checked",
+            "reason": "Tool availability is direct evidence for or against a tool capacity constraint.",
+        }],
     )
 
 

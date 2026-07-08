@@ -16,6 +16,9 @@ from .neo4j_client import Neo4jGraphStore
 from .ontology import OntologyRepository
 from .rca_analyzer import SchedulingRcaAnalyzer
 from .sqlite_repository import SQLiteRepository
+from .actions.registry import build_default_registry
+from .agent_runtime.runtime import LlmActionAgentRuntime
+from .agent_runtime.schemas import CreateSessionRequest as LlmRcaSessionRequest
 from pydantic import BaseModel, Field
 
 
@@ -54,9 +57,11 @@ class RcaBacktrackRequest(BaseModel):
 class NekoRcaResponse(BaseModel):
     session_id: str
     graph_id: str
-    state: str
+    status: str
     answer: str
     steps: list[dict[str, object]]
+    state: dict[str, object] = Field(default_factory=dict)
+    action_catalog: list[dict[str, object]] = Field(default_factory=list)
     reasoning_graph: dict[str, object] = Field(default_factory=dict)
     context: dict[str, object]
     summary: dict[str, object]
@@ -69,6 +74,7 @@ class AppState:
     graph_store: Neo4jGraphStore
     builder: SchedulingGraphBuilder
     rca_analyzer: SchedulingRcaAnalyzer
+    action_agent: LlmActionAgentRuntime
 
 
 state = AppState()
@@ -99,6 +105,7 @@ async def lifespan(app: FastAPI):
         state.repo,
         sql_bindings_path,
     )
+    state.action_agent = LlmActionAgentRuntime(build_default_registry(state.graph_store))
 
     yield
     state.graph_store.close()
@@ -125,6 +132,12 @@ def list_actions() -> dict[str, object]:
     return {"actions": state.ontology.list_actions()}
 
 
+@app.get("/agent/rca/actions/catalog")
+def list_llm_action_catalog() -> dict[str, object]:
+    """List neutral KG action capabilities available to the LLM Action Agent."""
+    return {"actions": state.action_agent.registry.catalog()}
+
+
 # ═══════════════════════════════════════════════════════════════
 # 新 Scheduling RCA API（通用框架）
 # ═══════════════════════════════════════════════════════════════
@@ -147,6 +160,42 @@ def build_rca_graph(request: BuildRcaGraphRequest):
         return state.builder.build(task_id, request.order_code)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to build RCA graph: {exc}") from exc
+
+
+@app.post("/agent/rca/llm/sessions")
+def create_llm_rca_session(request: LlmRcaSessionRequest):
+    """Create an LLM-driven RCA session. Backend only initializes memory and start entity."""
+    try:
+        return state.action_agent.create_session(request)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/agent/rca/llm/sessions/{session_id}")
+def get_llm_rca_session(session_id: str):
+    """Read the full LLM RCA working memory/session state."""
+    try:
+        return state.action_agent.get_session(session_id)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/agent/rca/llm/sessions/{session_id}/run")
+def run_llm_rca_session(session_id: str, max_steps: int = 10):
+    """Run the LLM-driven Action Agent until it answers, fails, or reaches max steps."""
+    try:
+        return state.action_agent.run(session_id, max_steps=max(1, max_steps))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/agent/rca/llm/run")
+def run_llm_rca_once(request: LlmRcaSessionRequest):
+    """Create and run one LLM-driven RCA session."""
+    try:
+        return state.action_agent.run_once(request)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/agent/rca/sessions")
@@ -271,18 +320,32 @@ async def analyze_with_neko(request: StartRcaRequest) -> NekoRcaResponse:
         raise HTTPException(status_code=502, detail=f"Failed to call NekoClaw gateway: {exc}") from exc
 
     steps = result.get("steps_override") or _neko_events_to_steps(result.get("events", []))
-    synthesis_payload = result.get("synthesis") or _extract_synthesis_payload(result.get("events", []))
+    synthesis_payload = _full_synthesis_payload(rca_session_id, result)
     answer = str(synthesis_payload.get("final_answer") or "") or str(result.get("answer") or "")
     if not answer:
         answer = _fallback_answer_from_tool_steps(steps)
     decision_maker = str(result.get("decision_maker") or "nekoclaw-agent")
     reasoning_graph = _safe_get_reasoning_graph(rca_session_id)
+    goal_completion = _safe_goal_completion(rca_session_id)
+    rca_session_snapshot = _safe_get_rca_session(rca_session_id)
+    frontend_state = _build_frontend_state(
+        rca_session_id=rca_session_id,
+        task_id=task_id,
+        steps=steps,
+        synthesis_payload=synthesis_payload,
+        reasoning_graph=reasoning_graph,
+        status="COMPLETED",
+        goal_completion=goal_completion,
+        rca_session_snapshot=rca_session_snapshot,
+    )
     return NekoRcaResponse(
         session_id=str(result.get("run_id") or session_key),
         graph_id=f"order-delay:{task_id}:all",
-        state="COMPLETED",
+        status="COMPLETED",
         answer=answer,
         steps=steps,
+        state=frontend_state,
+        action_catalog=state.action_agent.registry.catalog(),
         reasoning_graph=reasoning_graph,
         context={
             "task_id": task_id,
@@ -291,19 +354,204 @@ async def analyze_with_neko(request: StartRcaRequest) -> NekoRcaResponse:
             "fallback_used": bool(result.get("fallback_used")),
             "fallback_reason": result.get("fallback_reason"),
             "rca_session_id": rca_session_id,
+            "answer_goal": goal_completion.get("answer_goal") or _nested_get(rca_session_snapshot, "context", "answer_goal"),
+            "stop_guidance": goal_completion,
+            "recommendation_count": len(synthesis_payload.get("structured_recommendations", []) or []),
         },
         summary={
             "task_id": task_id,
+            "step_count": len(steps),
             "agent_step_count": len(steps),
             "decision_maker": decision_maker,
             "tool_call_count": int(result.get("tool_call_count") or 0),
             "rca_tool_call_count": int(result.get("rca_tool_call_count") or 0),
             "fallback_used": bool(result.get("fallback_used")),
             "delay_cost": (synthesis_payload.get("report_facts") or {}).get("task_delay_cost"),
+            "recommendation_count": len(synthesis_payload.get("structured_recommendations", []) or []),
             "node_count": len(reasoning_graph.get("nodes", [])) if isinstance(reasoning_graph, dict) else 0,
             "edge_count": len(reasoning_graph.get("edges", [])) if isinstance(reasoning_graph, dict) else 0,
         },
     )
+
+
+def _full_synthesis_payload(rca_session_id: str, result: dict[str, Any]) -> dict[str, Any]:
+    """Prefer the server-side full synthesis over the compact Neko tool payload."""
+    try:
+        payload = state.rca_analyzer.synthesize(rca_session_id)
+        if isinstance(payload, dict):
+            return payload
+    except Exception:
+        pass
+    payload = result.get("synthesis") or _extract_synthesis_payload(result.get("events", []))
+    return payload if isinstance(payload, dict) else {}
+
+
+def _build_frontend_state(
+    *,
+    rca_session_id: str,
+    task_id: int,
+    steps: list[dict[str, object]],
+    synthesis_payload: dict[str, Any],
+    reasoning_graph: dict[str, object],
+    status: str,
+    goal_completion: dict[str, Any],
+    rca_session_snapshot: dict[str, Any],
+) -> dict[str, object]:
+    report_facts = synthesis_payload.get("report_facts")
+    if not isinstance(report_facts, dict):
+        report_facts = {}
+    evidence_ids = synthesis_payload.get("evidence_ids")
+    if not isinstance(evidence_ids, list):
+        evidence_ids = []
+
+    graph_nodes = reasoning_graph.get("nodes", []) if isinstance(reasoning_graph, dict) else []
+    graph_edges = reasoning_graph.get("edges", []) if isinstance(reasoning_graph, dict) else []
+    return {
+        "session_id": rca_session_id,
+        "task_id": str(task_id),
+        "status": status,
+        "step_count": len(steps),
+        "steps": [_frontend_step(step, idx + 1) for idx, step in enumerate(steps)],
+        "known_facts": _known_facts_from_report(task_id, report_facts),
+        "evidence_store": _evidence_store_from_synthesis(evidence_ids, synthesis_payload),
+        "frontier_entities": reasoning_graph.get("frontier_entities", []) if isinstance(reasoning_graph, dict) else [],
+        "open_questions": synthesis_payload.get("insufficient_evidence", []),
+        "answer_sufficiency": {
+            "answer_sufficient": status == "COMPLETED",
+            "reason": str(goal_completion.get("reason") or "NekoClaw completed RCA synthesis."),
+        },
+        "answer_goal": goal_completion.get("answer_goal") or _nested_get(rca_session_snapshot, "context", "answer_goal"),
+        "stop_guidance": goal_completion,
+        "recommendations": synthesis_payload.get("recommendations", []),
+        "structured_recommendations": synthesis_payload.get("structured_recommendations", []),
+        "recommendation_evidence": synthesis_payload.get("recommendation_evidence", []),
+        "debug_trace": synthesis_payload.get("debug_trace", []),
+        "reasoning_graph": {
+            "nodes": graph_nodes,
+            "edges": graph_edges,
+        },
+    }
+
+
+def _safe_goal_completion(rca_session_id: str) -> dict[str, Any]:
+    try:
+        completion = state.rca_analyzer.evaluate_goal_completion(rca_session_id)
+        if isinstance(completion, dict):
+            try:
+                session = state.rca_analyzer.get_session(rca_session_id)
+                answer_goal = _nested_get(session, "context", "answer_goal")
+                if answer_goal is not None:
+                    completion = {**completion, "answer_goal": answer_goal}
+            except Exception:
+                pass
+            return completion
+    except Exception as exc:
+        return {"can_synthesize": False, "reason": str(exc)}
+    return {}
+
+
+def _safe_get_rca_session(rca_session_id: str) -> dict[str, Any]:
+    try:
+        session = state.rca_analyzer.get_session(rca_session_id)
+    except Exception:
+        return {}
+    return session if isinstance(session, dict) else {}
+
+
+def _nested_get(data: dict[str, Any], *keys: str) -> Any:
+    current: Any = data
+    for key in keys:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    return current
+
+
+def _frontend_step(step: dict[str, object], index: int) -> dict[str, object]:
+    action_name = str(step.get("action_name") or step.get("tool_name") or "unknown_action")
+    observation = str(step.get("observation") or "")
+    status = str(step.get("status") or "ok")
+    arguments = step.get("arguments") if isinstance(step.get("arguments"), dict) else {}
+    entity = step.get("entity_before")
+    entity_id = entity.get("id") if isinstance(entity, dict) else None
+    return {
+        "step": int(step.get("step_id") or step.get("step") or index),
+        "decision": {
+            "answer_sufficient": action_name == "synthesize_current_evidence",
+            "reason": observation,
+            "next_action": {
+                "name": action_name,
+                "entity_id": entity_id,
+                "arguments": arguments,
+            },
+        },
+        "action_result": {
+            "action_name": action_name,
+            "status": status,
+            "observation": observation,
+            "facts": [],
+            "evidence": [{"id": ev_id, "type": "rca", "supports": []} for ev_id in step.get("evidence_ids", [])]
+            if isinstance(step.get("evidence_ids"), list)
+            else [],
+        },
+        "raw_step": step,
+    }
+
+
+def _known_facts_from_report(task_id: int, report_facts: dict[str, Any]) -> list[dict[str, object]]:
+    facts: list[dict[str, object]] = []
+
+    def add(key: str, subject: str, value: Any, unit: str | None = None) -> None:
+        if value in (None, "", []):
+            return
+        item: dict[str, object] = {
+            "key": key,
+            "subject": subject,
+            "value": value,
+        }
+        if unit:
+            item["unit"] = unit
+        facts.append(item)
+
+    task_subject = f"task:{task_id}"
+    order_code = report_facts.get("order_code")
+    order_subject = f"order:{order_code}" if order_code else "order:unknown"
+
+    add("task.delay_cost", task_subject, report_facts.get("task_delay_cost"), "cost")
+    add("task.total_cost", task_subject, report_facts.get("task_total_cost"), "cost")
+    add("task.dominant_cost_type", task_subject, report_facts.get("primary_cost_driver"))
+    add("task.related_order", task_subject, order_code)
+    add("order.late_quantity", order_subject, report_facts.get("late_quantity"), "pieces")
+    add("order.max_delay_days", order_subject, report_facts.get("delay_days"), "days")
+    add("order.backlog_cost", order_subject, report_facts.get("backlog_cost"), "cost_per_piece_day")
+    add("order.required_quantity", order_subject, report_facts.get("required_quantity"), "pieces")
+    add("order.delivered_quantity", order_subject, report_facts.get("delivered_quantity"), "pieces")
+    add("order.shortage_quantity", order_subject, report_facts.get("coverage_gap"), "pieces")
+    return facts
+
+
+def _evidence_store_from_synthesis(evidence_ids: list[Any], synthesis_payload: dict[str, Any]) -> list[dict[str, object]]:
+    evidence = [
+        {
+            "id": str(ev_id),
+            "type": "rca",
+            "summary": str(ev_id),
+            "supports": [],
+        }
+        for ev_id in evidence_ids
+    ]
+    for idx, cause in enumerate(synthesis_payload.get("possible_root_causes", []) or []):
+        if not isinstance(cause, dict):
+            continue
+        evidence.append(
+            {
+                "id": f"root-cause:{idx + 1}",
+                "type": "root_cause",
+                "summary": str(cause.get("title") or cause.get("description") or "possible root cause"),
+                "supports": cause.get("supporting_evidence", []),
+            }
+        )
+    return evidence
 
 
 def _run_backend_rca_fallback(*, rca_session_id: str, task_id: int, reason: str) -> dict[str, Any]:
@@ -391,6 +639,20 @@ def _synthesize_existing_session_result(
     }
 
 
+def _session_goal_can_synthesize(rca_session_id: str) -> bool:
+    try:
+        completion = state.rca_analyzer.evaluate_goal_completion(rca_session_id)
+    except Exception:
+        completion = {}
+    if completion.get("can_synthesize") is True:
+        return True
+
+    # Keep the previous deep delay-cost guard as a conservative fallback for
+    # sessions created before answer_goal existed or when guidance evaluation
+    # cannot classify the current question.
+    return _session_direct_delay_chain_closed(rca_session_id) and _session_has_deep_rca_evidence(rca_session_id)
+
+
 def _session_direct_delay_chain_closed(rca_session_id: str) -> bool:
     try:
         session = state.rca_analyzer.get_session(rca_session_id)
@@ -441,20 +703,42 @@ def _session_has_deep_rca_evidence(rca_session_id: str) -> bool:
     except Exception:
         return False
     deep_actions = {
-        "inspect_task_logs",
         "inspect_item_bom_materials",
         "calculate_bom_material_requirements",
         "calculate_bom_material_shortage",
         "inspect_item_substitutions",
         "inspect_task_substitution_for_item",
         "inspect_machine_production_sequence",
+        "inspect_machine_load",
+        "inspect_machine_item_switches",
+        "inspect_machine_tool_switches",
+        "inspect_tool_usage",
+        "inspect_tool_availability",
     }
+    machine_tool_actions = {
+        "inspect_machine_production_sequence",
+        "inspect_machine_load",
+        "inspect_machine_item_switches",
+        "inspect_machine_tool_switches",
+        "inspect_tool_usage",
+        "inspect_tool_availability",
+    }
+    has_machine_tool_clue = False
+    has_machine_tool_verification = False
+    has_any_deep_action = False
     for step in session.get("steps", []):
         if not isinstance(step, dict):
             continue
+        observation = str(step.get("observation") or "")
+        if "machine_" in observation or "tool_" in observation or "机器" in observation or "设备" in observation or "工装" in observation or "切换" in observation:
+            has_machine_tool_clue = True
+        if step.get("status") == "ok" and step.get("action_name") in machine_tool_actions:
+            has_machine_tool_verification = True
         if step.get("status") == "ok" and step.get("action_name") in deep_actions:
-            return True
-    return False
+            has_any_deep_action = True
+    if has_machine_tool_clue and not has_machine_tool_verification:
+        return False
+    return has_any_deep_action
 
 
 def _first_float(*values: Any) -> float | None:
@@ -537,9 +821,14 @@ def _build_neko_rca_message(question: str, task_id: int, order_code: str | None,
         "Your next assistant action MUST be an RCA tool/function call, not plain text.\n"
         "First tool call MUST be get_current_context with exactly this argument:\n"
         f'{{"session_id":"{rca_session_id}"}}\n'
-        "After get_current_context returns, choose only from context.available_actions and call execute_entity_action.\n"
+        "After get_current_context returns, read answer_goal, cause_tree_summary, action_guidance, blocked_repeat_actions, and stop_guidance.\n"
+        "Choose only from context.available_actions and call execute_entity_action when more evidence is needed.\n"
+        "Prefer action_guidance.preferred_actions_on_current_entity when it is non-empty; do not call blocked_repeat_actions.\n"
+        "Use action_guidance and cause_tree_summary as flexible priority advice, not as a fixed sequence.\n"
         "Use jump_to_entity when a more relevant Order, Item, or Machine is discovered.\n"
-        "Call synthesize_current_evidence only after the evidence chain is sufficient.\n"
+        "Use backtrack_focus when the current entity has no action that can advance the active cause branch.\n"
+        "Call synthesize_current_evidence when stop_guidance.can_synthesize is true, or when remaining missing evidence is unavailable after reasonable attempts.\n"
+        "Match analysis depth to answer_goal.required_depth: enumeration is shallow, causal_explanation is deeper, aggregation uses representative high-impact evidence.\n"
         f"Task ID: {task_id}{order_part}\n"
         f"User question: {question}\n"
         "Final answer must be a four-section RCA report in Chinese and must cite only facts returned by tools."
@@ -574,20 +863,28 @@ async def _run_neko_until_synthesized(
         merged_events.extend(result.get("events", []))
         rca_session_id = _extract_rca_session_id(merged_events) or rca_session_id
 
+        synthesis_payload = _extract_synthesis_payload(merged_events)
+        if synthesis_payload:
+            result["events"] = merged_events
+            result["tool_call_count"] = _count_tool_calls(merged_events)
+            result["rca_tool_call_count"] = _count_rca_tool_calls(merged_events)
+            result["synthesis"] = synthesis_payload
+            return result
+
         if _has_tool_call(merged_events, "synthesize_current_evidence"):
             result["events"] = merged_events
             result["tool_call_count"] = _count_tool_calls(merged_events)
             result["rca_tool_call_count"] = _count_rca_tool_calls(merged_events)
             return result
 
-        if rca_session_id and _session_direct_delay_chain_closed(rca_session_id) and _session_has_deep_rca_evidence(rca_session_id):
+        if rca_session_id and _session_goal_can_synthesize(rca_session_id):
             return _synthesize_existing_session_result(
                 rca_session_id=rca_session_id,
                 task_id=task_id,
                 events=merged_events,
-                decision_maker="nekoclaw-agent+backend-stop-condition",
+                decision_maker="nekoclaw-agent+goal-aware-backend-stop",
                 fallback_used=False,
-                fallback_reason="direct delay-cost chain is closed",
+                fallback_reason="answer_goal stop guidance is satisfied",
             )
 
         if _count_tool_call_by_name(merged_events, "execute_entity_action") >= 6:
@@ -617,9 +914,9 @@ def _build_neko_continue_message(task_id: int, round_number: int, rca_session_id
         f"Continue RCA for task_id={task_id}. Continue request round={round_number}.\n"
         "Do not output a natural-language plan. The next assistant action MUST be an RCA tool/function call.\n"
         f"{session_part}"
-        "Then choose one action from available_actions and call execute_entity_action.\n"
+        "Then read answer_goal/cause_tree_summary/action_guidance/blocked_repeat_actions/stop_guidance and choose one action from available_actions if more evidence is needed.\n"
         "If a relevant Order/Item/Machine is available, call jump_to_entity.\n"
-        "When evidence is sufficient, call synthesize_current_evidence."
+        "Do not retry blocked_repeat_actions. When stop_guidance.can_synthesize is true, call synthesize_current_evidence."
     )
 
 
@@ -686,8 +983,6 @@ def _extract_synthesis_payload(events: list[dict[str, Any]]) -> dict[str, Any]:
     for event in reversed(events):
         if event.get("type") != "tool_execution_end":
             continue
-        if event.get("tool_name") != "synthesize_current_evidence":
-            continue
         raw_result = event.get("result")
         if not isinstance(raw_result, str):
             continue
@@ -695,7 +990,11 @@ def _extract_synthesis_payload(events: list[dict[str, Any]]) -> dict[str, Any]:
             data = json.loads(raw_result)
         except json.JSONDecodeError:
             continue
-        if isinstance(data, dict):
+        if not isinstance(data, dict):
+            continue
+        if event.get("tool_name") == "synthesize_current_evidence":
+            return data
+        if data.get("forced_synthesis") is True and data.get("final_answer"):
             return data
     return {}
 
@@ -721,7 +1020,7 @@ def _build_neko_retry_message(
         f'  "session_id": "{rca_session_id or ""}"\n'
         "}\n\n"
         f"Known context: {session_part}\n"
-        "After get_current_context returns, choose from available_actions and call execute_entity_action."
+        "After get_current_context returns, read cause_tree_summary/action_guidance/blocked_repeat_actions, choose from available_actions, and call execute_entity_action."
         f"\nTask ID: {task_id}{order_part}\n"
         f"User question: {question}"
     )

@@ -81,6 +81,11 @@ class ActionGateway:
 
         # ══ 获取 handler ══
         if action_key in state.executed_action_keys:
+            if state.last_repeat_action_key == action_key:
+                state.repeat_block_count += 1
+            else:
+                state.repeat_block_count = 1
+                state.last_repeat_action_key = action_key
             result = ActionResult(
                 action_name=action_name,
                 status="rejected",
@@ -88,7 +93,17 @@ class ActionGateway:
             )
             state = state_store.apply_action_result(state, result)
             state_store.save_session(state)
-            return build_action_observation(state, result), result
+            context = build_action_observation(state, result)
+            context["repeat_blocked"] = True
+            context["must_not_retry_same_action"] = True
+            context["repeat_block_count"] = state.repeat_block_count
+            context["hint"] = (
+                "This action was already executed on the current entity. "
+                "Choose a preferred action from action_guidance, jump to a relevant entity, or backtrack to a sibling cause branch."
+            )
+            if state.repeat_block_count >= 2:
+                context["force_turn"] = "backtrack_or_jump"
+            return context, result
 
         handler = get_handler(action_name)
         if handler is None:
@@ -119,6 +134,8 @@ class ActionGateway:
         state = state_store.apply_action_result(state, result)
         if result.status == "ok":
             state.executed_action_keys.add(action_key)
+            state.repeat_block_count = 0
+            state.last_repeat_action_key = None
 
         # ══ 保存 state ══
         state_store.save_session(state)

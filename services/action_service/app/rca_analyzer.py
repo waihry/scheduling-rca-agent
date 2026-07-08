@@ -32,12 +32,15 @@ from case.scheduling_rca.actions.action_registry import import_and_register_all
 from case.scheduling_rca.gateway.action_gateway import ActionGateway
 from case.scheduling_rca.gateway.entity_resolver import resolve_initial_entity, classify_question_intent
 from case.scheduling_rca.gateway.context_builder import build_current_context, build_action_observation
+from case.scheduling_rca.gateway.answer_goal import build_goal_guidance, evaluate_goal_completion, infer_answer_goal
+from case.scheduling_rca.gateway.cause_tree import filter_available_actions
 from case.scheduling_rca.gateway.backtrack_manager import backtrack
 from case.scheduling_rca.ontology.ontology_service import get_actions_for_entity
 from case.scheduling_rca.state.rca_state import RCAState
 from case.scheduling_rca.state import state_store as st
 from case.scheduling_rca.state import frontier as frontier_mgr
 from case.scheduling_rca.tools.synthesis_tools import handle_synthesize_current_evidence
+from case.scheduling_rca.recommendation_agent import RecommendationAgent
 
 # 启动时注册所有 action handler
 import_and_register_all()
@@ -83,6 +86,7 @@ class SchedulingRcaAnalyzer:
 
         initial_entity = resolve_initial_entity(question, params)
         intent = classify_question_intent(question)
+        answer_goal = infer_answer_goal(question, initial_entity_type=initial_entity.type)
         session_id = f"rca_{uuid4().hex[:12]}"
         graph_id = f"order-delay:{task_id}:all"
 
@@ -91,12 +95,16 @@ class SchedulingRcaAnalyzer:
             task_id=task_id,
             question=question,
             question_intent=intent,
+            answer_goal=answer_goal,
             graph_id=graph_id,
             current_entity=initial_entity,
         )
         st.save_session(state)
 
-        available_actions = get_actions_for_entity(initial_entity.type)
+        all_available_actions = get_actions_for_entity(initial_entity.type)
+        filter_info = filter_available_actions(state, all_available_actions)
+        available_actions = filter_info["available_actions"]
+        goal_guidance = build_goal_guidance(state, available_actions)
 
         return {
             "session_id": session_id,
@@ -108,6 +116,10 @@ class SchedulingRcaAnalyzer:
                 "current_entity_type": initial_entity.type,
                 "current_entity_id": initial_entity.id,
                 "question_intent": intent,
+                "answer_goal": answer_goal,
+                "action_guidance": goal_guidance["action_guidance"],
+                "stop_guidance": goal_guidance["stop_guidance"],
+                "cause_tree_summary": goal_guidance["cause_tree_summary"],
             },
             "steps": [],
             "answer": "",
@@ -115,11 +127,22 @@ class SchedulingRcaAnalyzer:
                 {"name": a.name, "description": a.description}
                 for a in available_actions
             ],
+            "answer_goal": goal_guidance["answer_goal"],
+            "action_guidance": goal_guidance["action_guidance"],
+            "stop_guidance": goal_guidance["stop_guidance"],
+            "cause_tree_summary": goal_guidance["cause_tree_summary"],
+            "executed_actions_on_current_entity": filter_info["executed_actions_on_current_entity"],
+            "blocked_repeat_actions": filter_info["blocked_repeat_actions"],
         }
 
     def get_session(self, session_id: str) -> dict[str, Any]:
         state = st.load_session(session_id)
-        available = get_actions_for_entity(state.current_entity.type) if state.current_entity else []
+        all_available = get_actions_for_entity(state.current_entity.type) if state.current_entity else []
+        filter_info = filter_available_actions(state, all_available)
+        available = filter_info["available_actions"]
+        goal_guidance = build_goal_guidance(state, available)
+        if self._should_hard_stop(state, goal_guidance["stop_guidance"]):
+            return self._goal_satisfied_response(state, goal_guidance["stop_guidance"])
         return {
             "session_id": state.session_id,
             "graph_id": state.graph_id,
@@ -130,6 +153,11 @@ class SchedulingRcaAnalyzer:
                 "current_entity_type": state.current_entity.type if state.current_entity else None,
                 "current_entity_id": state.current_entity.id if state.current_entity else None,
                 "step_count": state.step_count,
+                "question_intent": state.question_intent,
+                "answer_goal": goal_guidance["answer_goal"],
+                "action_guidance": goal_guidance["action_guidance"],
+                "stop_guidance": goal_guidance["stop_guidance"],
+                "cause_tree_summary": goal_guidance["cause_tree_summary"],
             },
             "steps": [s.model_dump() for s in state.reasoning_trace],
             "answer": "",
@@ -137,6 +165,12 @@ class SchedulingRcaAnalyzer:
                 {"name": a.name, "description": a.description}
                 for a in available
             ],
+            "answer_goal": goal_guidance["answer_goal"],
+            "action_guidance": goal_guidance["action_guidance"],
+            "stop_guidance": goal_guidance["stop_guidance"],
+            "cause_tree_summary": goal_guidance["cause_tree_summary"],
+            "executed_actions_on_current_entity": filter_info["executed_actions_on_current_entity"],
+            "blocked_repeat_actions": filter_info["blocked_repeat_actions"],
         }
 
     def run_next_step(
@@ -147,8 +181,13 @@ class SchedulingRcaAnalyzer:
     ) -> dict[str, Any]:
         state = st.load_session(session_id)
 
-        available = get_actions_for_entity(state.current_entity.type) if state.current_entity else []
+        all_available = get_actions_for_entity(state.current_entity.type) if state.current_entity else []
+        filter_info = filter_available_actions(state, all_available)
+        available = filter_info["available_actions"]
         available_names = [a.name for a in available]
+        completion = evaluate_goal_completion(state, available_names=available_names)
+        if self._should_hard_stop(state, completion):
+            return self._goal_satisfied_response(state, completion)
 
         action_name = requested_action or (available_names[0] if available_names else None)
         if not action_name:
@@ -165,7 +204,21 @@ class SchedulingRcaAnalyzer:
 
         # 重载 state
         state = st.load_session(session_id)
-        new_available = get_actions_for_entity(state.current_entity.type) if state.current_entity else []
+        all_new_available = get_actions_for_entity(state.current_entity.type) if state.current_entity else []
+        filter_info = filter_available_actions(state, all_new_available)
+        new_available = filter_info["available_actions"]
+        goal_guidance = build_goal_guidance(state, new_available)
+        if self._should_hard_stop(state, goal_guidance["stop_guidance"]):
+            return self._goal_satisfied_response(
+                state,
+                goal_guidance["stop_guidance"],
+                observation=result.observation,
+                anomaly_signals=result.anomaly_labels,
+                discovered_entities=[
+                    {"id": e.id, "type": e.type, "summary": e.summary}
+                    for e in result.new_entities[:10]
+                ],
+            )
 
         return {
             "session_id": session_id,
@@ -178,6 +231,17 @@ class SchedulingRcaAnalyzer:
                 "current_entity_id": state.current_entity.id if state.current_entity else None,
                 "step_count": state.step_count,
                 "observation": result.observation,
+                "answer_goal": goal_guidance["answer_goal"],
+                "action_guidance": goal_guidance["action_guidance"],
+                "stop_guidance": goal_guidance["stop_guidance"],
+                "cause_tree_summary": goal_guidance["cause_tree_summary"],
+                "recommended_focus": [
+                    {"id": e.id, "type": e.type, "summary": e.summary}
+                    for e in result.recommended_focus[:5]
+                ],
+                "suggested_next_actions": result.recommended_followups[:5],
+                "decision_hints": result.decision_hints[:8],
+                "working_hypotheses": result.possible_hypotheses,
             },
             "steps": [s.model_dump() for s in state.reasoning_trace],
             "answer": "",
@@ -191,6 +255,19 @@ class SchedulingRcaAnalyzer:
                 {"id": e.id, "type": e.type, "summary": e.summary}
                 for e in result.new_entities[:10]
             ],
+            "recommended_focus": [
+                {"id": e.id, "type": e.type, "summary": e.summary}
+                for e in result.recommended_focus[:5]
+            ],
+            "suggested_next_actions": result.recommended_followups[:5],
+            "decision_hints": result.decision_hints[:8],
+            "working_hypotheses": result.possible_hypotheses,
+            "answer_goal": goal_guidance["answer_goal"],
+            "action_guidance": goal_guidance["action_guidance"],
+            "stop_guidance": goal_guidance["stop_guidance"],
+            "cause_tree_summary": goal_guidance["cause_tree_summary"],
+            "executed_actions_on_current_entity": filter_info["executed_actions_on_current_entity"],
+            "blocked_repeat_actions": filter_info["blocked_repeat_actions"],
         }
 
     def jump_to_entity(self, session_id: str, entity_id: str) -> dict[str, Any]:
@@ -467,7 +544,11 @@ class SchedulingRcaAnalyzer:
         # 2. 自动运行多步
         for _ in range(self.MAX_STEPS):
             state = st.load_session(session_id)
-            available = get_actions_for_entity(state.current_entity.type) if state.current_entity else []
+            all_available = get_actions_for_entity(state.current_entity.type) if state.current_entity else []
+            available = filter_available_actions(state, all_available)["available_actions"]
+            completion = evaluate_goal_completion(state, available_names=[a.name for a in available])
+            if self._should_hard_stop(state, completion):
+                break
             available_names = [a.name for a in available]
             next_action = self._auto_decide_action(state, available_names)
             if next_action is None:
@@ -533,7 +614,90 @@ class SchedulingRcaAnalyzer:
     def synthesize(self, session_id: str) -> dict[str, Any]:
         import json
         result_json = handle_synthesize_current_evidence({"session_id": session_id})
-        return json.loads(result_json)
+        payload = json.loads(result_json)
+        if not isinstance(payload, dict) or payload.get("error"):
+            return payload
+        try:
+            current_state = st.load_session(session_id)
+            payload = RecommendationAgent(self.sql_executor).enhance_synthesis(current_state, payload)
+        except Exception as exc:
+            payload.setdefault("recommendation_warnings", []).append(str(exc))
+        return payload
+
+    def evaluate_goal_completion(self, session_id: str) -> dict[str, Any]:
+        state = st.load_session(session_id)
+        all_available = get_actions_for_entity(state.current_entity.type) if state.current_entity else []
+        available = filter_available_actions(state, all_available)["available_actions"]
+        return evaluate_goal_completion(state, available_names=[a.name for a in available])
+
+    @staticmethod
+    def _should_hard_stop(state: RCAState, completion: dict[str, Any]) -> bool:
+        goal = getattr(state, "answer_goal", {}) or {}
+        return (
+            goal.get("goal_type") == "enumeration"
+            and goal.get("required_depth") == "shallow"
+            and completion.get("can_synthesize") is True
+        )
+
+    def _goal_satisfied_response(
+        self,
+        state: RCAState,
+        completion: dict[str, Any],
+        *,
+        observation: str | None = None,
+        anomaly_signals: list[str] | None = None,
+        discovered_entities: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        reason = completion.get("reason") or "The requested answer goal is already satisfied."
+        message = observation or "当前问题是浅层列表查询，目标结果已找到，不再继续深挖。"
+        return {
+            "session_id": state.session_id,
+            "graph_id": state.graph_id,
+            "state": "GOAL_SATISFIED",
+            "is_terminal": False,
+            "next_actions": [],
+            "context": {
+                "current_entity_type": state.current_entity.type if state.current_entity else None,
+                "current_entity_id": state.current_entity.id if state.current_entity else None,
+                "step_count": state.step_count,
+                "observation": message,
+                "answer_goal": state.answer_goal,
+                "action_guidance": {
+                    "principle": "The shallow enumeration goal is complete; synthesize current evidence instead of executing more actions.",
+                    "prioritized_actions": [],
+                    "preferred_actions_on_current_entity": [],
+                    "active_cause_branch": None,
+                    "active_gaps": [],
+                    "deprioritize": [],
+                    "jump_policy": "Do not jump; synthesize the collected list evidence.",
+                },
+                "stop_guidance": completion,
+                "cause_tree_summary": completion.get("cause_tree_summary", {}),
+            },
+            "steps": [s.model_dump() for s in state.reasoning_trace],
+            "answer": "",
+            "available_actions": [],
+            "observation": message,
+            "anomaly_signals": anomaly_signals or [],
+            "discovered_entities": discovered_entities or [],
+            "answer_goal": state.answer_goal,
+            "action_guidance": {
+                "principle": "The shallow enumeration goal is complete; synthesize current evidence instead of executing more actions.",
+                "prioritized_actions": [],
+                "preferred_actions_on_current_entity": [],
+                "active_cause_branch": None,
+                "active_gaps": [],
+                "deprioritize": [],
+                "jump_policy": "Do not jump; synthesize the collected list evidence.",
+            },
+            "stop_guidance": completion,
+            "cause_tree_summary": completion.get("cause_tree_summary", {}),
+            "executed_actions_on_current_entity": [],
+            "blocked_repeat_actions": [],
+            "force_turn": "synthesize_current_evidence",
+            "goal_satisfied": True,
+            "goal_satisfied_reason": reason,
+        }
 
     @staticmethod
     def _auto_pick_frontier_entity(state: RCAState):
@@ -546,6 +710,11 @@ class SchedulingRcaAnalyzer:
         return None
 
     def _session_response(self, state: RCAState, available: list) -> dict[str, Any]:
+        filter_info = filter_available_actions(state, available)
+        available = filter_info["available_actions"]
+        goal_guidance = build_goal_guidance(state, available)
+        if self._should_hard_stop(state, goal_guidance["stop_guidance"]):
+            return self._goal_satisfied_response(state, goal_guidance["stop_guidance"])
         return {
             "session_id": state.session_id,
             "graph_id": state.graph_id,
@@ -556,6 +725,11 @@ class SchedulingRcaAnalyzer:
                 "current_entity_type": state.current_entity.type if state.current_entity else None,
                 "current_entity_id": state.current_entity.id if state.current_entity else None,
                 "step_count": state.step_count,
+                "question_intent": state.question_intent,
+                "answer_goal": goal_guidance["answer_goal"],
+                "action_guidance": goal_guidance["action_guidance"],
+                "stop_guidance": goal_guidance["stop_guidance"],
+                "cause_tree_summary": goal_guidance["cause_tree_summary"],
             },
             "steps": [s.model_dump() for s in state.reasoning_trace],
             "answer": "",
@@ -563,4 +737,10 @@ class SchedulingRcaAnalyzer:
                 {"name": a.name, "description": a.description}
                 for a in available
             ],
+            "answer_goal": goal_guidance["answer_goal"],
+            "action_guidance": goal_guidance["action_guidance"],
+            "stop_guidance": goal_guidance["stop_guidance"],
+            "cause_tree_summary": goal_guidance["cause_tree_summary"],
+            "executed_actions_on_current_entity": filter_info["executed_actions_on_current_entity"],
+            "blocked_repeat_actions": filter_info["blocked_repeat_actions"],
         }

@@ -104,6 +104,7 @@ class OrderDelayGraphBuilder:
         graph_id = self.graph_id(task_id, None)
         graph = GraphAccumulator()
         task_node = self._add_task_and_cost_as_properties(graph, task_id)
+        self._add_all_cost_results(graph)
         scoped_order_codes = self._task_order_codes(task_id)
         order_nodes = self._add_orders_and_demand_relations(graph, task_node, scoped_order_codes)
         item_codes = self._collect_item_codes(graph)
@@ -121,6 +122,7 @@ class OrderDelayGraphBuilder:
 
         nodes = list(graph.nodes.values())
         edges = list(graph.edges.values())
+        self.graph_store.clear_all_entities()
         self.graph_store.write_graph(graph_id, nodes, edges)
         return BuildGraphResponse(
             graph_id=graph_id,
@@ -159,6 +161,30 @@ class OrderDelayGraphBuilder:
             task["cost_source_row_id"] = str(cost.get("id") or task_id)
         task_node = graph.node(f"task:{task_id}", "Task", f"Task {task_id}", **task)
         return task_node
+
+    def _add_all_cost_results(self, graph: GraphAccumulator) -> None:
+        for row in self.repo.fetch_cost_results():
+            result_id = str(row.get("id") or _hash(str(row)))
+            cost_task_id = str(row.get("task_id"))
+            task_node = graph.node(
+                f"task:{cost_task_id}",
+                "Task",
+                f"Task {cost_task_id}",
+                task_id=cost_task_id,
+            )
+            cost_node = graph.node(
+                f"cost-result:{result_id}",
+                "CostResult",
+                f"CostResult {cost_task_id}",
+                **row,
+            )
+            graph.edge(
+                task_node,
+                "HAS_COST_RESULT",
+                cost_node,
+                edge_id=f"biz_cost_result:{result_id}",
+                **_edge_props("biz_cost_result", row),
+            )
 
     def _add_orders_and_demand_relations(self, graph: GraphAccumulator, task_node: str, scoped_order_codes: set[str]) -> dict[str, str]:
         order_nodes: dict[str, str] = {}

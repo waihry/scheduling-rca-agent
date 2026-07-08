@@ -13,6 +13,8 @@ from .context_limiter import (
     limit_observations,
     trim_entity_list,
 )
+from .answer_goal import build_goal_guidance
+from .cause_tree import filter_available_actions
 
 
 def build_current_context(state: RCAState) -> dict[str, Any]:
@@ -30,9 +32,12 @@ def build_current_context(state: RCAState) -> dict[str, Any]:
             "message": "当前会话没有活动实体。请先调用 start_rca_session。",
         }
 
-    available_actions = get_actions_for_entity(state.current_entity.type)
+    all_available_actions = get_actions_for_entity(state.current_entity.type)
+    filter_info = filter_available_actions(state, all_available_actions)
+    available_actions = filter_info["available_actions"]
     recent_obs = limit_observations(state, 5)
     top_frontier = limit_frontier(state, 3)
+    goal_guidance = build_goal_guidance(state, available_actions)
 
     known_facts: list[str] = []
     if state.step_count == 0:
@@ -61,6 +66,12 @@ def build_current_context(state: RCAState) -> dict[str, Any]:
             }
             for a in available_actions
         ],
+        "answer_goal": goal_guidance["answer_goal"],
+        "action_guidance": goal_guidance["action_guidance"],
+        "stop_guidance": goal_guidance["stop_guidance"],
+        "cause_tree_summary": goal_guidance["cause_tree_summary"],
+        "executed_actions_on_current_entity": filter_info["executed_actions_on_current_entity"],
+        "blocked_repeat_actions": filter_info["blocked_repeat_actions"],
         "evidence_summary": limit_evidence_summary(state, 5),
         "step_count": state.step_count,
         "reasoning_constraints": [
@@ -80,9 +91,21 @@ def build_action_observation(state: RCAState, result: ActionResult) -> dict[str,
         "status": result.status,
         "observation": result.observation,
     }
+    all_available_actions = get_actions_for_entity(state.current_entity.type) if state.current_entity else []
+    filter_info = filter_available_actions(state, all_available_actions)
+    goal_guidance = build_goal_guidance(state, filter_info["available_actions"])
+    observation["answer_goal"] = goal_guidance["answer_goal"]
+    observation["action_guidance"] = goal_guidance["action_guidance"]
+    observation["stop_guidance"] = goal_guidance["stop_guidance"]
+    observation["cause_tree_summary"] = goal_guidance["cause_tree_summary"]
+    observation["executed_actions_on_current_entity"] = filter_info["executed_actions_on_current_entity"]
+    observation["blocked_repeat_actions"] = filter_info["blocked_repeat_actions"]
 
     if result.new_entities:
         observation["discovered_entities"] = trim_entity_list(result.new_entities, 10)
+
+    if result.recommended_focus:
+        observation["recommended_focus"] = trim_entity_list(result.recommended_focus, 5)
 
     if result.anomaly_labels:
         observation["anomaly_signals"] = result.anomaly_labels
@@ -96,8 +119,12 @@ def build_action_observation(state: RCAState, result: ActionResult) -> dict[str,
     if result.possible_hypotheses:
         observation["working_hypotheses"] = result.possible_hypotheses
 
+    if result.decision_hints:
+        observation["decision_hints"] = result.decision_hints[:8]
+
     # 如果状态变为终端，提示
     if result.status in ("no_data", "error"):
         observation["hint"] = "当前 action 未返回有效数据，考虑回退或切换到其他实体。"
 
     return observation
+

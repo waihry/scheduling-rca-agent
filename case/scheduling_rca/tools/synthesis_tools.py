@@ -44,6 +44,12 @@ class ReportFacts:
     machine_sequences: list[str] = field(default_factory=list)
     machine_production_batches: list[dict[str, Any]] = field(default_factory=list)
     business_logs_found: int = 0
+    machine_constraints: list[dict[str, Any]] = field(default_factory=list)
+    tool_constraints: list[dict[str, Any]] = field(default_factory=list)
+
+    finished_item_code: str | None = None
+    scoped_item_codes: list[str] = field(default_factory=list)
+    scoped_machine_codes: list[str] = field(default_factory=list)
 
 
 def _analysis_entry(state) -> tuple[str, str]:
@@ -251,6 +257,159 @@ def _remember_machine_batch(facts: "ReportFacts", batch: dict[str, Any] | None) 
         facts.machine_sequences.append(normalized["machine_code"])
 
 
+def _remember_resource_constraints_from_text(facts: "ReportFacts", text: str) -> None:
+    if not text:
+        return
+    machines = _unique_re_matches(r"machine_\d+", text)
+    tools = _unique_re_matches(r"tool_\d+", text)
+    if machines and _contains_any(text, ["队列", "靠后", "排队", "延后", "晚产", "late", "queue", "sequence"]):
+        for machine in machines:
+            _remember_constraint(
+                facts.machine_constraints,
+                {
+                    "machine_code": machine,
+                    "constraint_type": "production_sequence_or_queue",
+                    "source_text": text,
+                },
+                ("machine_code", "constraint_type"),
+            )
+            _append_unique(facts.machine_sequences, machine)
+    if machines and _contains_any(text, ["负载", "产能", "capacity", "load"]):
+        for machine in machines:
+            _remember_constraint(
+                facts.machine_constraints,
+                {
+                    "machine_code": machine,
+                    "constraint_type": "machine_load_or_capacity",
+                    "source_text": text,
+                },
+                ("machine_code", "constraint_type"),
+            )
+            _append_unique(facts.machine_sequences, machine)
+    if tools and _contains_any(text, ["切换", "工装", "tool", "switch"]):
+        for machine in machines or [None]:
+            _remember_constraint(
+                facts.tool_constraints,
+                {
+                    "machine_code": machine,
+                    "tool_codes": tools,
+                    "constraint_type": "tool_switch",
+                    "source_text": text,
+                },
+                ("machine_code", "constraint_type", "tool_codes"),
+            )
+            if machine:
+                _append_unique(facts.machine_sequences, machine)
+
+
+def _remember_constraint(target: list[dict[str, Any]], row: dict[str, Any], key_fields: tuple[str, ...]) -> None:
+    def key(value: dict[str, Any]) -> tuple[str, ...]:
+        parts: list[str] = []
+        for field in key_fields:
+            item = value.get(field)
+            if isinstance(item, list):
+                parts.append(",".join(str(v) for v in item))
+            else:
+                parts.append(str(item))
+        return tuple(parts)
+
+    row_key = key(row)
+    for existing in target:
+        if key(existing) == row_key:
+            return
+    target.append(row)
+
+
+def _merge_machine_constraints(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for row in rows:
+        machine = str(row.get("machine_code") or "").strip()
+        if not machine:
+            continue
+        if machine not in merged:
+            merged[machine] = {
+                "machine_code": machine,
+                "constraint_types": [],
+                "constraint_type": "",
+                "source_texts": [],
+            }
+            order.append(machine)
+        target = merged[machine]
+        constraint_type = str(row.get("constraint_type") or "").strip()
+        if constraint_type:
+            _append_unique(target["constraint_types"], constraint_type)
+        source_text = str(row.get("source_text") or "").strip()
+        if source_text:
+            _append_unique(target["source_texts"], source_text)
+        for numeric_key in ("load_ratio", "item_swap_count"):
+            value = row.get(numeric_key)
+            if value is None:
+                continue
+            current = target.get(numeric_key)
+            try:
+                target[numeric_key] = max(float(current), float(value)) if current is not None else value
+            except (TypeError, ValueError):
+                target[numeric_key] = current if current is not None else value
+    result: list[dict[str, Any]] = []
+    for machine in order:
+        row = merged[machine]
+        row["constraint_type"] = " / ".join(row["constraint_types"]) or "machine_constraint"
+        result.append(row)
+    return result
+
+
+def _merge_tool_constraints(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for row in rows:
+        machine = str(row.get("machine_code") or "").strip() or "related_machine"
+        if machine not in merged:
+            merged[machine] = {
+                "machine_code": None if machine == "related_machine" else machine,
+                "tool_codes": [],
+                "constraint_types": [],
+                "constraint_type": "",
+                "source_texts": [],
+            }
+            order.append(machine)
+        target = merged[machine]
+        for tool in row.get("tool_codes") or []:
+            _append_unique(target["tool_codes"], str(tool))
+        constraint_type = str(row.get("constraint_type") or "").strip()
+        if constraint_type:
+            _append_unique(target["constraint_types"], constraint_type)
+        source_text = str(row.get("source_text") or "").strip()
+        if source_text:
+            _append_unique(target["source_texts"], source_text)
+        value = row.get("tool_swap_count")
+        if value is not None:
+            current = target.get("tool_swap_count")
+            try:
+                target["tool_swap_count"] = max(float(current), float(value)) if current is not None else value
+            except (TypeError, ValueError):
+                target["tool_swap_count"] = current if current is not None else value
+    result: list[dict[str, Any]] = []
+    for machine in order:
+        row = merged[machine]
+        row["constraint_type"] = " / ".join(row["constraint_types"]) or "tool_constraint"
+        result.append(row)
+    return result
+
+
+def _unique_re_matches(pattern: str, text: str) -> list[str]:
+    result: list[str] = []
+    for match in re.findall(pattern, text):
+        if match not in result:
+            result.append(match)
+    return result
+
+
+def _contains_any(text: str, tokens: list[str]) -> bool:
+    lower = text.lower()
+    return any(token.lower() in lower for token in tokens)
+
+
 def _extract_machine_batches_from_text(text: str) -> list[dict[str, Any]]:
     if not text or "machine_" not in text:
         return []
@@ -305,6 +464,170 @@ def _entity_code(entity: Any) -> str | None:
             return str(value)
     label = getattr(entity, "label", None)
     return str(label) if label else getattr(entity, "id", None)
+
+
+def _append_unique(values: list[str], value: Any) -> None:
+    if value in (None, "", []):
+        return
+    text = str(value)
+    if text not in values:
+        values.append(text)
+
+
+def _code_from_node_id(node_id: Any, prefix: str) -> str | None:
+    if not node_id:
+        return None
+    text = str(node_id)
+    marker = f"{prefix}:"
+    if text.startswith(marker):
+        return text[len(marker):]
+    return None
+
+
+def _item_code_from_entity(entity: Any) -> str | None:
+    if not entity:
+        return None
+    key = getattr(entity, "key", {}) or {}
+    if key.get("item_code"):
+        return str(key["item_code"])
+    return _code_from_node_id(getattr(entity, "id", None), "item")
+
+
+def _machine_code_from_entity(entity: Any) -> str | None:
+    if not entity:
+        return None
+    key = getattr(entity, "key", {}) or {}
+    if key.get("machine_code"):
+        return str(key["machine_code"])
+    return _code_from_node_id(getattr(entity, "id", None), "machine")
+
+
+def _step_item_codes(step: Any) -> set[str]:
+    result: set[str] = set()
+    for entity in (getattr(step, "entity_before", None), getattr(step, "entity_after", None)):
+        code = _item_code_from_entity(entity)
+        if code:
+            result.add(code)
+    observation = str(getattr(step, "observation", "") or "")
+    result.update(re.findall(r"item_\d+", observation))
+    return result
+
+
+def _edge_relation(edge: Any) -> str:
+    return str(getattr(edge, "relation", "") or "")
+
+
+def _scope_report_facts(state: Any, facts: "ReportFacts") -> None:
+    """Keep report facts on the current delayed order chain.
+
+    A task can contain many unrelated items and machine batches. The final RCA
+    should only summarize items reached from the active delayed order, plus its
+    BOM/substitution/resource neighborhood.
+    """
+
+    finished_codes: list[str] = []
+    scoped_items: list[str] = []
+    scoped_machines: list[str] = []
+
+    order_node_ids: set[str] = set()
+    for entity in getattr(state, "visited_entities", {}).values():
+        if getattr(entity, "type", None) != "Order":
+            continue
+        code = entity.key.get("order_code") if getattr(entity, "key", None) else None
+        if facts.order_code and code == facts.order_code:
+            order_node_ids.add(entity.id)
+        elif not facts.order_code:
+            order_node_ids.add(entity.id)
+
+    for edge in getattr(state, "visited_edges", {}).values():
+        relation = _edge_relation(edge)
+        if relation in {"DEMANDS_ITEM", "DELIVERED_ITEM"} and (not order_node_ids or edge.source in order_node_ids):
+            item_code = _code_from_node_id(edge.target, "item")
+            if item_code:
+                _append_unique(finished_codes, item_code)
+                _append_unique(scoped_items, item_code)
+
+    if not finished_codes:
+        for item in facts.key_items:
+            item_code = item.get("item_code")
+            if item_code and item.get("required_quantity") is not None:
+                _append_unique(finished_codes, item_code)
+                _append_unique(scoped_items, item_code)
+                break
+
+    for req in facts.material_requirements:
+        finished = req.get("finished_item_code") or req.get("output_item_code")
+        material = req.get("material_item_code") or req.get("input_item_code") or req.get("item_code")
+        if not finished_codes or finished in finished_codes:
+            _append_unique(scoped_items, finished)
+            _append_unique(scoped_items, material)
+
+    for shortage in facts.material_shortages:
+        finished = shortage.get("finished_item_code")
+        material = shortage.get("material_item_code") or shortage.get("item_code")
+        substitute = shortage.get("substitute_item_code")
+        if not finished_codes or finished in finished_codes or material in scoped_items:
+            _append_unique(scoped_items, finished)
+            _append_unique(scoped_items, material)
+            _append_unique(scoped_items, substitute)
+
+    for edge in getattr(state, "visited_edges", {}).values():
+        relation = _edge_relation(edge)
+        source_item = _code_from_node_id(edge.source, "item")
+        target_item = _code_from_node_id(edge.target, "item")
+        source_machine = _code_from_node_id(edge.source, "machine")
+        target_machine = _code_from_node_id(edge.target, "machine")
+        if relation in {"REQUIRES_MATERIAL", "CAN_BE_SUBSTITUTED_BY", "SUBSTITUTED_BY_IN_TASK"} and source_item in scoped_items:
+            _append_unique(scoped_items, target_item)
+        if relation == "CAN_RUN_ON" and source_item in scoped_items:
+            _append_unique(scoped_machines, target_machine)
+        if relation == "PRODUCES_ITEM" and target_item in scoped_items:
+            _append_unique(scoped_machines, source_machine)
+
+    for batch in facts.machine_production_batches:
+        if batch.get("item_code") in scoped_items:
+            _append_unique(scoped_machines, batch.get("machine_code"))
+
+    if not scoped_items:
+        return
+
+    facts.finished_item_code = finished_codes[0] if finished_codes else scoped_items[0]
+    facts.scoped_item_codes = scoped_items
+    facts.scoped_machine_codes = scoped_machines
+
+    facts.key_items = [
+        item for item in facts.key_items
+        if item.get("item_code") in scoped_items
+    ]
+    facts.material_requirements = [
+        req for req in facts.material_requirements
+        if (
+            (req.get("finished_item_code") in finished_codes)
+            or (req.get("material_item_code") in scoped_items)
+            or (req.get("input_item_code") in scoped_items)
+        )
+    ]
+    facts.material_shortages = [
+        row for row in facts.material_shortages
+        if (
+            (row.get("finished_item_code") in finished_codes)
+            or ((row.get("material_item_code") or row.get("item_code")) in scoped_items)
+        )
+    ]
+    facts.machine_production_batches = [
+        row for row in facts.machine_production_batches
+        if row.get("item_code") in scoped_items
+    ]
+    if scoped_machines:
+        facts.machine_sequences = [code for code in facts.machine_sequences if code in scoped_machines]
+        facts.machine_constraints = [
+            row for row in facts.machine_constraints
+            if row.get("machine_code") in scoped_machines
+        ]
+        facts.tool_constraints = [
+            row for row in facts.tool_constraints
+            if row.get("machine_code") in scoped_machines or not row.get("machine_code")
+        ]
 
 
 def _step_entity_id(step: Any) -> str:
@@ -458,6 +781,36 @@ def _extract_report_facts(state) -> ReportFacts:
             machine_code = entity.key.get("machine_code") or _entity_code(entity)
             if machine_code and machine_code not in facts.machine_sequences:
                 facts.machine_sequences.append(str(machine_code))
+            if machine_code and summary.get("load_ratio") is not None:
+                _remember_constraint(
+                    facts.machine_constraints,
+                    {
+                        "machine_code": str(machine_code),
+                        "constraint_type": "machine_load_or_capacity",
+                        "load_ratio": summary.get("load_ratio"),
+                    },
+                    ("machine_code", "constraint_type"),
+                )
+            if machine_code and summary.get("item_swap_count") is not None:
+                _remember_constraint(
+                    facts.machine_constraints,
+                    {
+                        "machine_code": str(machine_code),
+                        "constraint_type": "item_switch",
+                        "item_swap_count": summary.get("item_swap_count"),
+                    },
+                    ("machine_code", "constraint_type"),
+                )
+            if machine_code and summary.get("tool_swap_count") is not None:
+                _remember_constraint(
+                    facts.tool_constraints,
+                    {
+                        "machine_code": str(machine_code),
+                        "constraint_type": "tool_switch",
+                        "tool_swap_count": summary.get("tool_swap_count"),
+                    },
+                    ("machine_code", "constraint_type"),
+                )
 
     for evidence in state.evidence.values():
         ev_facts = evidence.facts or {}
@@ -465,6 +818,7 @@ def _extract_report_facts(state) -> ReportFacts:
             text_value = ev_facts.get(text_key)
             if isinstance(text_value, str):
                 _remember_material_shortage(facts, _extract_material_shortage_from_text(text_value))
+                _remember_resource_constraints_from_text(facts, text_value)
                 for batch in _extract_machine_batches_from_text(text_value):
                     _remember_machine_batch(facts, batch)
         if "delay_cost" in ev_facts:
@@ -484,6 +838,30 @@ def _extract_report_facts(state) -> ReportFacts:
         facts.backlog_cost = _first_number(facts.backlog_cost, ev_facts.get("backlog_cost"))
         facts.computed_delay_cost = _first_number(facts.computed_delay_cost, ev_facts.get("computed_delay_cost"))
         _remember_machine_batch(facts, ev_facts)
+        if ev_facts.get("machine_code") and (
+            ev_facts.get("load_ratio") is not None or ev_facts.get("item_swap_count") is not None
+        ):
+            _remember_constraint(
+                facts.machine_constraints,
+                {
+                    "machine_code": str(ev_facts.get("machine_code")),
+                    "constraint_type": "item_switch" if ev_facts.get("item_swap_count") is not None else "machine_load_or_capacity",
+                    "load_ratio": ev_facts.get("load_ratio"),
+                    "item_swap_count": ev_facts.get("item_swap_count"),
+                },
+                ("machine_code", "constraint_type"),
+            )
+        if ev_facts.get("machine_code") and ev_facts.get("tool_swap_count") is not None:
+            _remember_constraint(
+                facts.tool_constraints,
+                {
+                    "machine_code": str(ev_facts.get("machine_code")),
+                    "constraint_type": "tool_switch",
+                    "tool_swap_count": ev_facts.get("tool_swap_count"),
+                    "tool_codes": _unique_re_matches(r"tool_\d+", str(ev_facts.get("tool_sequence") or "")),
+                },
+                ("machine_code", "constraint_type", "tool_codes"),
+            )
 
         if ev_facts.get("material_item_code"):
             material = dict(ev_facts)
@@ -498,6 +876,7 @@ def _extract_report_facts(state) -> ReportFacts:
                 text_value = h_facts.get(text_key)
                 if isinstance(text_value, str):
                     _remember_material_shortage(facts, _extract_material_shortage_from_text(text_value))
+                    _remember_resource_constraints_from_text(facts, text_value)
                     for batch in _extract_machine_batches_from_text(text_value):
                         _remember_machine_batch(facts, batch)
 
@@ -520,6 +899,33 @@ def _extract_report_facts(state) -> ReportFacts:
             code = _entity_code(step.entity_after or step.entity_before)
             if code and code not in facts.machine_sequences:
                 facts.machine_sequences.append(code)
+        if action in {"inspect_task_logs", "inspect_item_logs"} and step.status == "ok":
+            _remember_resource_constraints_from_text(facts, observation)
+        if action in {"inspect_machine_production_sequence", "inspect_machine_load", "inspect_machine_item_switches"} and step.status == "ok":
+            machine_code = _entity_code(step.entity_after or step.entity_before)
+            if machine_code:
+                constraint_type = "machine_load_or_capacity" if action == "inspect_machine_load" else "production_sequence_or_queue"
+                _remember_constraint(
+                    facts.machine_constraints,
+                    {
+                        "machine_code": machine_code,
+                        "constraint_type": constraint_type,
+                        "source_text": observation,
+                    },
+                    ("machine_code", "constraint_type"),
+                )
+        if action == "inspect_machine_tool_switches" and step.status == "ok":
+            machine_code = _entity_code(step.entity_after or step.entity_before)
+            _remember_constraint(
+                facts.tool_constraints,
+                {
+                    "machine_code": machine_code,
+                    "tool_codes": _unique_re_matches(r"tool_\d+", observation),
+                    "constraint_type": "tool_switch",
+                    "source_text": observation,
+                },
+                ("machine_code", "constraint_type", "tool_codes"),
+            )
         if action == "inspect_task_logs" and step.status == "ok":
             facts.business_logs_found += 1
 
@@ -529,6 +935,7 @@ def _extract_report_facts(state) -> ReportFacts:
         facts.primary_cost_driver = "delay_cost"
     if facts.order_code is None and facts.delay_orders:
         facts.order_code = facts.delay_orders[0]
+    _scope_report_facts(state, facts)
     return facts
 
 
@@ -596,6 +1003,54 @@ def _build_root_causes(facts: ReportFacts, annotated_steps: list[dict[str, Any]]
             ],
         })
 
+    for row in _merge_machine_constraints(facts.machine_constraints):
+        machine = row.get("machine_code") or "相关机器"
+        if not machine:
+            continue
+        roots.append({
+            "level": "deep",
+            "title": f"{machine} 生产队列或产能约束",
+            "description": (
+                f"当前证据指向 {machine} 的生产顺序、队列位置或负载约束影响了 {facts.finished_item_code or '成品'} 的到期前产出，"
+                f"从而导致订单 {facts.order_code} 中 {_fmt(facts.late_quantity)} 件发生晚交。"
+            ),
+            "severity": facts.computed_delay_cost or facts.task_delay_cost or 0,
+            "confidence": "medium",
+            "supporting_steps": [
+                s["step_id"] for s in annotated_steps
+                if s.get("business_stage") in {"machine", "log", "item"}
+            ],
+            "supporting_evidence": [
+                f"machine={machine}",
+                f"constraint_type={row.get('constraint_type')}",
+                f"late_quantity={_fmt(facts.late_quantity)}",
+            ],
+        })
+
+    for row in _merge_tool_constraints(facts.tool_constraints):
+        machine = row.get("machine_code") or "相关机器"
+        tools = row.get("tool_codes") or []
+        tool_text = ", ".join(str(tool) for tool in tools) if tools else "相关工装"
+        roots.append({
+            "level": "deep",
+            "title": f"{machine} 工装切换约束",
+            "description": (
+                f"当前证据指向 {machine} 在生产 {facts.finished_item_code or '成品'} 前后存在 {tool_text} 工装切换，"
+                "该切换可能造成生产节奏被打断或队列后移，是晚产和延期成本的深层原因之一。"
+            ),
+            "severity": facts.computed_delay_cost or facts.task_delay_cost or 0,
+            "confidence": "medium",
+            "supporting_steps": [
+                s["step_id"] for s in annotated_steps
+                if s.get("business_stage") in {"machine", "log"}
+            ],
+            "supporting_evidence": [
+                f"machine={machine}",
+                f"tools={tool_text}",
+                f"constraint_type={row.get('constraint_type')}",
+            ],
+        })
+
     if not roots:
         roots.append({
             "level": "direct",
@@ -647,6 +1102,50 @@ def _build_recommendations(facts: ReportFacts, root_causes: list[dict[str, Any]]
     if any(rc.get("level") == "deep" for rc in root_causes):
         recommendations.append("若深层物料短缺证据成立，应同步复核 BOM 原料补货、替代料策略和排程投料逻辑。")
     return recommendations
+
+
+def _build_recommendations(facts: ReportFacts, root_causes: list[dict[str, Any]]) -> list[str]:
+    order = facts.order_code or "相关订单"
+    item = facts.finished_item_code or (facts.scoped_item_codes[0] if facts.scoped_item_codes else "相关物料")
+    recommendations = [
+        f"复核订单 {order} 的晚交批次，确认 {_fmt(facts.late_quantity)} 件晚交是否由生产完成晚、交付登记晚或交付批次绑定晚导致。",
+    ]
+    if facts.coverage_gap is not None and facts.coverage_gap <= 0:
+        recommendations.append(
+            f"订单总量已覆盖，优先检查 {item} 的到期前可用产出是否被分配给其他订单，重点核对订单优先级、库存分配口径和 delivery result 的订单映射。"
+        )
+    if facts.material_shortages:
+        for shortage in facts.material_shortages[:2]:
+            material = shortage.get("material_item_code") or shortage.get("item_code") or "相关原料"
+            substitute = shortage.get("substitute_item_code")
+            recommendations.append(
+                f"针对已确认短缺的 {material}，补齐缺口 {_fmt(shortage.get('shortage_quantity'))}"
+                + (f"，并复核替代料 {substitute} 的可用量与占用情况。" if substitute else "。")
+            )
+    elif facts.material_shortage_checked:
+        recommendations.append("BOM 原料短缺当前未被证据支持，暂不把补料作为首要优化动作，应先排查交付时点和批次分配。")
+    merged_machine_constraints = _merge_machine_constraints(facts.machine_constraints)
+    merged_tool_constraints = _merge_tool_constraints(facts.tool_constraints)
+    if merged_machine_constraints:
+        machine = merged_machine_constraints[0].get("machine_code") or "相关机器"
+        recommendations.append(
+            f"针对 {machine} 的队列/产能约束，优先复核 {item} 晚产批次前后的生产顺序，将当前订单高延期成本批次前移，或转移到可生产 {item} 的低负载设备。"
+        )
+    if merged_tool_constraints:
+        row = merged_tool_constraints[0]
+        machine = row.get("machine_code") or "相关机器"
+        tools = ", ".join(str(v) for v in (row.get("tool_codes") or [])) or "相关工装"
+        recommendations.append(
+            f"针对 {machine} 上的 {tools} 工装切换，合并相同工装连续生产窗口，减少到期日前切换次数，并评估是否为 {item} 预留固定工装窗口。"
+        )
+    machines = facts.scoped_machine_codes or facts.machine_sequences
+    if machines and not (merged_machine_constraints or merged_tool_constraints):
+        recommendations.append(
+            f"复核 {', '.join(machines[:3])} 在订单到期日前后的生产序列，只在确认当前订单被低优先级批次挤占后再调整排程。"
+        )
+    if not recommendations:
+        recommendations.append("继续补查订单交付、生产批次和成本映射证据后再给出优化动作。")
+    return recommendations[:6]
 
 
 def _format_item_overview(facts: ReportFacts, item: dict[str, Any]) -> str:
@@ -823,6 +1322,300 @@ def _format_final_answer(
     return "\n".join(lines)
 
 
+def _step_is_in_scope(step: Any, facts: ReportFacts) -> bool:
+    if not facts.scoped_item_codes:
+        return True
+    action = getattr(step, "action_name", "")
+    if action in {
+        "inspect_cost_profile",
+        "list_delay_cost_orders",
+        "list_late_delivery_orders",
+        "calculate_order_coverage_gap",
+        "inspect_order_deliveries",
+        "inspect_order_delay_cost",
+        "inspect_order_demand",
+        "rank_order_items",
+        "diagnose_delivery_mapping",
+    }:
+        return True
+    item_codes = _step_item_codes(step)
+    return not item_codes or bool(item_codes.intersection(set(facts.scoped_item_codes)))
+
+
+def _scoped_business_steps(state: Any, facts: ReportFacts) -> list[Any]:
+    return [step for step in _business_steps(state) if _step_is_in_scope(step, facts)]
+
+
+def _format_key_step_lines(annotated_steps: list[dict[str, Any]], limit: int = 8) -> list[str]:
+    lines: list[str] = []
+    for step in annotated_steps:
+        if step.get("is_debug_only"):
+            continue
+        action = step.get("action_name") or "-"
+        finding = str(step.get("finding") or "").strip()
+        if not finding:
+            continue
+        lines.append(f"- `{action}`：{finding}")
+        if len(lines) >= limit:
+            break
+    return lines
+
+
+def _direct_conclusion(facts: ReportFacts) -> str:
+    if _direct_delay_chain_closed(facts):
+        return (
+            f"任务 {facts.task_id} 的延期成本为 {_fmt(facts.task_delay_cost)}，直接来自订单 {facts.order_code} 的部分晚交："
+            f"{_fmt(facts.late_quantity)} 件晚交 {_fmt(facts.delay_days)} 天，延期单价 {_fmt(facts.backlog_cost)}，"
+            f"计算得到 {_fmt(facts.computed_delay_cost)}，与 Task delay_cost 一致。"
+        )
+    return (
+        f"任务 {facts.task_id} 存在延期成本证据，但当前还没有完整闭合晚交数量、延期天数、延期单价和 Task delay_cost 之间的计算链路。"
+    )
+
+
+def _deep_assessment_lines(facts: ReportFacts) -> list[str]:
+    lines: list[str] = []
+    if facts.material_shortage_checked:
+        if facts.material_shortages:
+            for row in facts.material_shortages[:3]:
+                material = row.get("material_item_code") or row.get("item_code") or "-"
+                lines.append(
+                    f"- BOM/替代料分支支持异常：{material} 需求={_fmt(row.get('required_quantity') or row.get('material_required_quantity'))}，"
+                    f"库存={_fmt(row.get('inventory_quantity'))}，替代后缺口={_fmt(row.get('shortage_quantity'))}。"
+                )
+        else:
+            lines.append("- BOM 原料短缺分支已检查，当前证据未形成短缺结论。")
+    if facts.machine_production_batches:
+        batch_desc = "；".join(
+            f"{row.get('machine_code')} 生产 {row.get('item_code')} 数量={_fmt(row.get('produced_quantity'))}"
+            + (f"，日期={row.get('production_day')}" if row.get("production_day") else "")
+            for row in facts.machine_production_batches[:4]
+        )
+        lines.append(f"- 生产批次证据：{batch_desc}。")
+    merged_machine_constraints = _merge_machine_constraints(facts.machine_constraints)
+    merged_tool_constraints = _merge_tool_constraints(facts.tool_constraints)
+    if merged_machine_constraints:
+        machine_desc = "；".join(
+            f"{row.get('machine_code')}={row.get('constraint_type')}"
+            for row in merged_machine_constraints[:4]
+        )
+        lines.append(f"- 机器分支证据：{machine_desc}。")
+    if merged_tool_constraints:
+        tool_desc = "；".join(
+            f"{row.get('machine_code') or '相关机器'} 工装={','.join(str(v) for v in (row.get('tool_codes') or [])) or '-'}"
+            for row in merged_tool_constraints[:4]
+        )
+        lines.append(f"- 工装分支证据：{tool_desc}。")
+    if not facts.machine_production_batches and not merged_machine_constraints and not merged_tool_constraints and (facts.scoped_machine_codes or facts.machine_sequences):
+        machines = facts.scoped_machine_codes or facts.machine_sequences
+        lines.append(f"- 已定位相关生产资源：{', '.join(machines[:5])}，但当前证据尚不足以证明设备产能或排程顺序就是根因。")
+    if not lines:
+        lines.append("- 当前没有足够的物料、设备、工装或映射证据支撑深层根因结论。")
+    return lines
+
+
+def _root_judgement_lines(facts: ReportFacts, root_causes: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    if _direct_delay_chain_closed(facts):
+        lines.append(
+            f"- 直接成本来源：订单 {facts.order_code} 部分数量晚交。这个结论解释了延期成本如何产生，但还不是生产/物料层面的深层根因。"
+        )
+    deep_causes = [cause for cause in root_causes if cause.get("level") == "deep"]
+    if deep_causes:
+        for cause in deep_causes:
+            lines.append(f"- 深层根因：{cause.get('title')}。{cause.get('description')}")
+    elif facts.coverage_gap is not None and facts.coverage_gap <= 0:
+        lines.append(
+            "- 深层判断：订单总量已覆盖，因此问题重点不是“是否交付”，而是为什么部分数量发生在到期日之后。"
+            "若 BOM 短缺和设备产能没有形成支持证据，应优先转向交付批次绑定、订单优先级、库存分配或交付映射口径。"
+        )
+    else:
+        lines.append("- 深层判断：当前证据仍不足，需要继续确认订单覆盖、生产完成时间和上游约束。")
+    return lines
+
+
+def _format_evidence_driven_answer(
+    facts: ReportFacts,
+    root_causes: list[dict[str, Any]],
+    excluded_causes: list[dict[str, str]],
+    recommendations: list[str],
+    annotated_steps: list[dict[str, Any]],
+) -> str:
+    lines = [
+        "## 问题理解",
+        "",
+        f"用户问题：{facts.question}",
+        f"分析入口：{facts.entry_type} {facts.entry_id}",
+        f"分析意图：{facts.intent or 'delay_rca'}",
+        "",
+        "## 结论摘要",
+        "",
+        _direct_conclusion(facts),
+        "",
+        "## 关键证据链",
+        "",
+    ]
+    lines.extend(_format_key_step_lines(annotated_steps) or ["- 当前没有可用于报告的关键业务步骤。"])
+    lines.extend(["", "## 分支判断", ""])
+    lines.extend(_deep_assessment_lines(facts))
+    lines.extend(["", "## 根因判断", ""])
+    lines.extend(_root_judgement_lines(facts, root_causes))
+    lines.extend(["", "## 已排除或暂不支持", ""])
+    if excluded_causes:
+        for index, cause in enumerate(excluded_causes, 1):
+            lines.append(f"{index}. **{cause['title']}**：{cause['reason']}")
+    else:
+        lines.append("当前没有足够证据明确排除其他原因。")
+    lines.extend(["", "## 处理建议", ""])
+    for index, recommendation in enumerate(recommendations, 1):
+        lines.append(f"{index}. {recommendation}")
+    return "\n".join(lines) + "\n"
+
+
+def _answer_goal_type(state: Any) -> str:
+    goal = getattr(state, "answer_goal", {}) or {}
+    if isinstance(goal, dict):
+        return str(goal.get("goal_type") or "")
+    return ""
+
+
+def _format_goal_answer(
+    state: Any,
+    facts: ReportFacts,
+    root_causes: list[dict[str, Any]],
+    excluded_causes: list[dict[str, str]],
+    recommendations: list[str],
+    annotated_steps: list[dict[str, Any]] | None = None,
+) -> str:
+    goal_type = _answer_goal_type(state)
+    if goal_type == "enumeration":
+        return _format_enumeration_answer(facts)
+    if goal_type == "verification":
+        return _format_verification_answer(facts, root_causes, excluded_causes)
+    if goal_type == "aggregation":
+        return _format_aggregation_answer(facts, root_causes, excluded_causes)
+    return _format_evidence_driven_answer(
+        facts,
+        root_causes,
+        excluded_causes,
+        recommendations,
+        annotated_steps or [],
+    )
+
+
+def _format_enumeration_answer(facts: ReportFacts) -> str:
+    orders = facts.delay_orders or ([facts.order_code] if facts.order_code else [])
+    unique_orders: list[str] = []
+    for order in orders:
+        if order and order not in unique_orders:
+            unique_orders.append(str(order))
+
+    lines = [
+        "## 问题理解",
+        "",
+        f"用户要查询任务 {facts.task_id} 下的延迟订单列表。本次问题属于列表查询，不展开物料、设备、工装等深层根因分析。",
+        "",
+        "## 查询结果",
+        "",
+    ]
+
+    if not unique_orders:
+        lines.append("当前证据中没有找到延迟订单。")
+    else:
+        lines.append(f"共找到 {len(unique_orders)} 个延迟订单：")
+        lines.append("")
+        for order in unique_orders:
+            details = []
+            if facts.late_quantity is not None:
+                details.append(f"晚交数量：{_fmt(facts.late_quantity)}")
+            if facts.delay_days is not None:
+                details.append(f"最大延期天数：{_fmt(facts.delay_days)}")
+            if facts.backlog_cost is not None:
+                details.append(f"延期单价：{_fmt(facts.backlog_cost)}")
+            if facts.computed_delay_cost is not None:
+                details.append(f"延期成本：{_fmt(facts.computed_delay_cost)}")
+            elif facts.task_delay_cost is not None and len(unique_orders) == 1:
+                details.append(f"延期成本：{_fmt(facts.task_delay_cost)}")
+            suffix = f"（{'；'.join(details)}）" if details else ""
+            lines.append(f"- {order}{suffix}")
+
+    lines.extend([
+        "",
+        "## 查询依据",
+        "",
+    ])
+    if facts.task_delay_cost is not None:
+        lines.append(f"- `inspect_cost_profile` 确认任务 delay_cost={_fmt(facts.task_delay_cost)}。")
+    if unique_orders:
+        lines.append("- `list_delay_cost_orders` 返回上述订单存在延期成本证据。")
+    if facts.late_quantity is not None or facts.delay_days is not None:
+        lines.append(f"- 当前证据显示晚交数量={_fmt(facts.late_quantity)}，延期天数={_fmt(facts.delay_days)}。")
+
+    lines.extend([
+        "",
+        "## 未展开内容",
+        "",
+        "本问题目标是列出延迟订单，因此没有继续分析 BOM、库存、设备负载、工装约束等深层原因。需要原因分析时，可以继续追问某个订单为什么延迟。",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def _format_verification_answer(
+    facts: ReportFacts,
+    root_causes: list[dict[str, Any]],
+    excluded_causes: list[dict[str, str]],
+) -> str:
+    lines = [
+        "## 问题理解",
+        "",
+        f"用户问题：{facts.question}",
+        "",
+        "## 判断结论",
+        "",
+    ]
+    if root_causes and root_causes[0].get("confidence") != "low":
+        lines.append("当前证据支持存在相关异常，但是否完全等同于用户假设，需要结合下列证据判断。")
+    else:
+        lines.append("当前证据不足以支持该假设。")
+    lines.extend(["", "## 证据", ""])
+    for cause in root_causes:
+        supporting = cause.get("supporting_evidence") or []
+        if supporting:
+            lines.append(f"- {cause.get('title')}：{'；'.join(str(v) for v in supporting)}")
+    if excluded_causes:
+        lines.extend(["", "## 反向证据或已排除项", ""])
+        for item in excluded_causes:
+            lines.append(f"- {item.get('title')}：{item.get('reason')}")
+    return "\n".join(lines)
+
+
+def _format_aggregation_answer(
+    facts: ReportFacts,
+    root_causes: list[dict[str, Any]],
+    excluded_causes: list[dict[str, str]],
+) -> str:
+    lines = [
+        "## 问题理解",
+        "",
+        f"用户问题：{facts.question}",
+        "",
+        "## 汇总结果",
+        "",
+    ]
+    if facts.delay_orders:
+        lines.append(f"当前定位到 {len(facts.delay_orders)} 个延期相关订单：{', '.join(facts.delay_orders)}。")
+    if root_causes:
+        lines.append("当前可归纳的主要原因或证据链如下：")
+        for cause in root_causes:
+            lines.append(f"- {cause.get('title')}：{cause.get('description')}")
+    if excluded_causes:
+        lines.extend(["", "## 已排除或暂不支持", ""])
+        for item in excluded_causes:
+            lines.append(f"- {item.get('title')}：{item.get('reason')}")
+    return "\n".join(lines)
+
+
 def handle_get_reasoning_graph(input_data: dict) -> str:
     """Return current RCA graph, trace and evidence for frontend visualization/debug."""
     session_id = input_data.get("session_id", "")
@@ -914,7 +1707,8 @@ def handle_synthesize_current_evidence(input_data: dict) -> str:
 
     state = SESSION_STORE[session_id]
     facts = _extract_report_facts(state)
-    annotated_steps = [_annotate_step(step) for step in _business_steps(state)]
+    scoped_steps = _scoped_business_steps(state, facts)
+    annotated_steps = [_annotate_step(step) for step in scoped_steps]
     reasoning_process = _build_reasoning_process(facts)
     root_causes = _build_root_causes(facts, annotated_steps)
     excluded_causes = _build_excluded_causes(facts)
@@ -926,7 +1720,14 @@ def handle_synthesize_current_evidence(input_data: dict) -> str:
         insufficient.extend(getattr(step, "missing_evidence", []) or [])
     insufficient = sorted(set(insufficient))
 
-    final_answer = _format_final_answer(facts, root_causes, excluded_causes, recommendations)
+    final_answer = _format_goal_answer(
+        state,
+        facts,
+        root_causes,
+        excluded_causes,
+        recommendations,
+        annotated_steps,
+    )
     synthesis = SynthesisResult(
         question_understanding=(
             f"用户问题：{state.question}。分析入口：{facts.entry_type} {facts.entry_id}。"
@@ -942,6 +1743,8 @@ def handle_synthesize_current_evidence(input_data: dict) -> str:
     )
     payload = synthesis.model_dump()
     payload["report_facts"] = facts.__dict__
+    payload["answer_goal"] = getattr(state, "answer_goal", {}) or {}
+    payload["answer_goal_type"] = _answer_goal_type(state)
     payload["business_steps"] = annotated_steps
     payload["debug_trace"] = [
         {

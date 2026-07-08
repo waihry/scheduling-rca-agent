@@ -55,6 +55,14 @@ def _get_json(path: str) -> str:
         return json.dumps({"error": "connection_error", "detail": str(exc.reason)}, ensure_ascii=False)
 
 
+def _loads_dict(raw: str) -> dict[str, Any]:
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _compact_json(raw: str, *, mode: str) -> str:
     try:
         data = json.loads(raw)
@@ -77,6 +85,14 @@ def _compact_json(raw: str, *, mode: str) -> str:
             "step_count": context.get("step_count"),
             "next_actions": data.get("next_actions", []),
             "available_actions": data.get("available_actions", []),
+            "answer_goal": data.get("answer_goal") or context.get("answer_goal"),
+            "action_guidance": data.get("action_guidance") or context.get("action_guidance"),
+            "stop_guidance": data.get("stop_guidance") or context.get("stop_guidance"),
+            "cause_tree_summary": data.get("cause_tree_summary") or context.get("cause_tree_summary"),
+            "executed_actions_on_current_entity": data.get("executed_actions_on_current_entity", []),
+            "blocked_repeat_actions": data.get("blocked_repeat_actions", []),
+            "force_turn": data.get("force_turn"),
+            "goal_satisfied": data.get("goal_satisfied", False),
             "observation": data.get("observation") or context.get("observation"),
             "anomaly_signals": data.get("anomaly_signals", []),
             "discovered_entities": data.get("discovered_entities", []),
@@ -93,17 +109,35 @@ def _compact_json(raw: str, *, mode: str) -> str:
             "step_count": context.get("step_count"),
             "observation": data.get("observation") or context.get("observation"),
             "next_actions": data.get("next_actions", []),
+            "available_actions": data.get("available_actions", []),
+            "answer_goal": data.get("answer_goal") or context.get("answer_goal"),
+            "action_guidance": data.get("action_guidance") or context.get("action_guidance"),
+            "stop_guidance": data.get("stop_guidance") or context.get("stop_guidance"),
+            "cause_tree_summary": data.get("cause_tree_summary") or context.get("cause_tree_summary"),
+            "executed_actions_on_current_entity": data.get("executed_actions_on_current_entity", []),
+            "blocked_repeat_actions": data.get("blocked_repeat_actions", []),
+            "repeat_blocked": data.get("repeat_blocked", False),
+            "must_not_retry_same_action": data.get("must_not_retry_same_action", False),
+            "repeat_block_count": data.get("repeat_block_count", 0),
+            "force_turn": data.get("force_turn"),
+            "goal_satisfied": data.get("goal_satisfied", False),
             "anomaly_signals": data.get("anomaly_signals", []),
             "discovered_entities": data.get("discovered_entities", []),
         }, ensure_ascii=False)
 
     if mode == "synthesis":
         return json.dumps({
+            "forced_synthesis": data.get("forced_synthesis", False),
+            "session_id": data.get("session_id"),
             "final_answer": data.get("final_answer"),
+            "answer_goal_type": data.get("answer_goal_type"),
             "possible_root_causes": data.get("possible_root_causes", []),
             "recommendations": data.get("recommendations", []),
+            "structured_recommendations": data.get("structured_recommendations", []),
+            "recommendation_evidence": data.get("recommendation_evidence", []),
             "insufficient_evidence": data.get("insufficient_evidence", []),
             "evidence_ids": data.get("evidence_ids", []),
+            "action_response": data.get("action_response"),
         }, ensure_ascii=False)
 
     return raw[:8000]
@@ -141,6 +175,20 @@ async def _execute_entity_action(input_data: dict[str, Any], ctx: ToolContext) -
         "arguments": input_data.get("arguments", {}),
     }
     raw = await asyncio.to_thread(_post_json, f"/agent/rca/sessions/{session_id}/actions", payload)
+    action_data = _loads_dict(raw)
+    if action_data.get("force_turn") == "synthesize_current_evidence" or action_data.get("goal_satisfied") is True:
+        synth_raw = await asyncio.to_thread(_post_json, f"/agent/rca/sessions/{session_id}/synthesize", {})
+        synth_data = _loads_dict(synth_raw)
+        if synth_data and not synth_data.get("error"):
+            synth_data["forced_synthesis"] = True
+            synth_data["session_id"] = session_id
+            synth_data["action_response"] = {
+                "state": action_data.get("state"),
+                "observation": action_data.get("observation"),
+                "goal_satisfied_reason": action_data.get("goal_satisfied_reason"),
+                "stop_guidance": action_data.get("stop_guidance"),
+            }
+            return _compact_json(json.dumps(synth_data, ensure_ascii=False), mode="synthesis")
     return _compact_json(raw, mode="action")
 
 

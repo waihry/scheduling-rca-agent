@@ -98,6 +98,7 @@ class ActionResult(BaseModel):
 
     recommended_focus: list[EntityRef] = Field(default_factory=list)
     recommended_followups: list[str] = Field(default_factory=list)
+    decision_hints: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # ── 推理步骤 ──────────────────────────────────────────────────

@@ -420,14 +420,15 @@
       "source_tables": ["biz_machine_production_result"],
       "sql_lines": [
         "SELECT",
-        "  tool_code,",
+        "  :tool_code AS tool_code,",
         "  COUNT(DISTINCT machine_code) AS machines_used,",
         "  COUNT(DISTINCT item_code) AS items_produced,",
         "  SUM(amount) AS total_amount,",
         "  COUNT(*) AS usage_rows",
         "FROM biz_machine_production_result",
-        "WHERE task_id = :task_id AND tool_code = :tool_code",
-        "GROUP BY tool_code"
+        "WHERE task_id = :task_id",
+        "  AND (tool_code = :tool_code OR tool_code LIKE :tool_code || ',%' OR tool_code LIKE '%,' || :tool_code OR tool_code LIKE '%,' || :tool_code || ',%')",
+        "GROUP BY :tool_code"
       ]
     },
     "tool.get_availability": {
@@ -441,11 +442,12 @@
         "  COALESCE(p.machines_used, 0) AS machines_used",
         "FROM biz_tool t",
         "LEFT JOIN (",
-        "  SELECT tool_code, SUM(amount) AS total_amount,",
+        "  SELECT :tool_code AS tool_code, SUM(amount) AS total_amount,",
         "    COUNT(DISTINCT machine_code) AS machines_used",
         "  FROM biz_machine_production_result",
-        "  WHERE task_id = :task_id AND tool_code = :tool_code",
-        "  GROUP BY tool_code",
+        "  WHERE task_id = :task_id",
+        "    AND (tool_code = :tool_code OR tool_code LIKE :tool_code || ',%' OR tool_code LIKE '%,' || :tool_code OR tool_code LIKE '%,' || :tool_code || ',%')",
+        "  GROUP BY :tool_code",
         ") p ON p.tool_code = t.tool_code",
         "WHERE t.tool_code = :tool_code"
       ]

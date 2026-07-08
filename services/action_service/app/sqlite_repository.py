@@ -32,6 +32,9 @@ class SQLiteRepository:
                 return row
         return None
 
+    def fetch_cost_results(self) -> list[dict[str, Any]]:
+        return self.execute_sql("SELECT * FROM biz_cost_result ORDER BY task_id, id")
+
     def fetch_order_lines(self, task_id: int, order_code: str) -> list[dict[str, Any]]:
         return self.execute_binding(
             "rank_shortage_items",
