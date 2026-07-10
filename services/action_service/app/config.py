@@ -28,11 +28,11 @@ def load_settings() -> Settings:
         sqlite_db_path=_path_env("SQLITE_DB_PATH", "/app/data/demo.db"),
         ontology_resources_path=_path_env(
             "ONTOLOGY_RESOURCES_PATH",
-            "/app/case/order_delay_rca/ontology/order-delay-resources.json",
+            "/app/case/scheduling_rca/ontology/resource/resource_ontology.json",
         ),
         ontology_sql_path=_path_env(
             "ONTOLOGY_SQL_PATH",
-            "/app/case/order_delay_rca/ontology/order-delay-sql.json",
+            "/app/case/scheduling_rca/sql/sql_bindings.json",
         ),
         neo4j_uri=os.environ.get("NEO4J_URI", "bolt://neo4j:7687"),
         neo4j_user=os.environ.get("NEO4J_USER", "neo4j"),

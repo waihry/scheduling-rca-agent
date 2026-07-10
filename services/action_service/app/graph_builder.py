@@ -98,7 +98,7 @@ class OrderDelayGraphBuilder:
     @staticmethod
     def graph_id(task_id: int, order_code: str | None = None) -> str:
         suffix = order_code or "all"
-        return f"order-delay:{task_id}:{suffix}"
+        return f"scheduling-rca:{task_id}:{suffix}"
 
     def build(self, task_id: int, order_code: str | None = None) -> BuildGraphResponse:
         graph_id = self.graph_id(task_id, None)

@@ -1,34 +1,43 @@
 # Action Service
 
-The Action Service is the backend for deterministic RCA actions.
+The Action Service is the FastAPI backend for Scheduling RCA.
 
 Responsibilities:
 
 ```text
-1. Load ontology resources from case/order_delay_rca/ontology.
-2. Execute fixed SQL bindings against case/order_delay_rca/data/demo.db.
-3. Convert selected DB facts and computed facts into a Neo4j evidence graph.
-4. Query Neo4j paths for the ReAct framework.
+1. Load scheduling RCA SQL bindings and resource metadata.
+2. Read scheduling demo data from SQLite.
+3. Build the Neo4j knowledge graph.
+4. Expose fine-grained RCA actions and RCA session APIs.
+5. Coordinate NekoClaw RCA runs when the LLM gateway is enabled.
 ```
 
-It intentionally does not contain LLM logic.
+Default Docker config:
 
-## API
+```text
+SQLITE_DB_PATH=/app/data/demo.db
+RCA_SQL_BINDINGS_PATH=/app/case/scheduling_rca/sql/sql_bindings.json
+ONTOLOGY_RESOURCES_PATH=/app/case/scheduling_rca/ontology/resource/resource_ontology.json
+NEO4J_URI=bolt://neo4j:7687
+```
+
+Useful endpoints:
 
 ```text
 GET  /health
-GET  /ontology/actions
-POST /graphs/order-delay/build
-POST /graphs/order-delay/query
+GET  /agent/rca/actions/catalog
+POST /agent/rca/graph/build
+POST /agent/rca/sessions
+GET  /agent/rca/sessions/{session_id}
+POST /agent/rca/sessions/{session_id}/actions
+POST /agent/rca/sessions/{session_id}/synthesize
+POST /agent/neko/rca/analyze
 ```
 
-`build` request:
+Build a task graph:
 
-```json
-{
-  "task_id": 2063858363246186496,
-  "order_code": "O_1780628138832"
-}
+```bash
+curl -X POST http://localhost:8000/agent/rca/graph/build \
+  -H "Content-Type: application/json" \
+  -d "{\"task_id\":\"990000000000000021\"}"
 ```
-
-`query` returns graph paths, facts, nodes, and edges.

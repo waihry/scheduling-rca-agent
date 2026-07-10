@@ -7,6 +7,8 @@ __pycache__/
 data/*.db-shm
 data/*.db-wal
 data/*.bak
+data/*.bak-shm
+data/*.bak-wal
 
 services/**/__pycache__/
 services/**/*.pyc

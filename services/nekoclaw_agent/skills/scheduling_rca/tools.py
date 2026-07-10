@@ -18,7 +18,10 @@ from urllib.request import Request, urlopen
 from nekoclaw.tools import FunctionTool, ToolContext
 
 
-ACTION_BASE_URL = os.environ.get("ORDER_DELAY_ACTION_BASE_URL", "http://action-service:8000").rstrip("/")
+ACTION_BASE_URL = os.environ.get(
+    "SCHEDULING_RCA_ACTION_BASE_URL",
+    os.environ.get("ORDER_DELAY_ACTION_BASE_URL", "http://action-service:8000"),
+).rstrip("/")
 
 
 def _post_json(path: str, payload: dict[str, Any]) -> str:

@@ -35,7 +35,7 @@ def handle_start_rca_session(input_data: dict) -> str:
 
     # 创建 session
     session_id = f"rca_{uuid4().hex[:12]}"
-    graph_id = f"order-delay:{task_id or 'unknown'}:all"
+    graph_id = f"scheduling-rca:{task_id or 'unknown'}:all"
 
     state = RCAState(
         session_id=session_id,

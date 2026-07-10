@@ -1,0 +1,298 @@
+{
+  "resource_relations": {
+    "name": "scheduling_rca_relation_resources",
+    "version": "0.1.0",
+    "source_file": "../resource_ontology.json",
+    "description": "Relation resources extracted from the scheduling RCA resource ontology. This file describes graph edge resources only.",
+    "graph_store": "neo4j",
+    "database": {
+      "type": "sqlite",
+      "path": "data/demo.db"
+    },
+    "source_trace_fields": [
+      "source_table",
+      "source_row_id",
+      "edge_id"
+    ],
+    "relations": [
+      {
+        "relation_type": "HAS_COST_RESULT",
+        "source_entity": "Task",
+        "target_entity": "CostResult",
+        "source_table": "biz_cost_result",
+        "build_method": "_add_all_cost_results",
+        "edge_id_template": "biz_cost_result:{id_or_hash}",
+        "description": "Connects a scheduling task to its cost result row.",
+        "key_properties": [
+          "task_id",
+          "delay_cost",
+          "setup_cost",
+          "holding_cost",
+          "substitution_cost",
+          "production_cost",
+          "total_cost"
+        ]
+      },
+      {
+        "relation_type": "EVALUATES_ORDER",
+        "source_entity": "Task",
+        "target_entity": "Order",
+        "source_table": "biz_order",
+        "build_method": "_add_orders_and_demand_relations",
+        "edge_id_template": "task-order:{task_node_id}:{order_code}",
+        "description": "Connects a task to an order included in the task analysis scope.",
+        "key_properties": [
+          "order_code"
+        ]
+      },
+      {
+        "relation_type": "DEMANDS_ITEM",
+        "source_entity": "Order",
+        "target_entity": "Item",
+        "source_table": "biz_order",
+        "build_method": "_add_orders_and_demand_relations",
+        "edge_id_template": "biz_order:{source_row_id}",
+        "description": "Connects an order to the item it demands.",
+        "key_properties": [
+          "order_code",
+          "item_code",
+          "quantity",
+          "priority",
+          "last_due_date"
+        ]
+      },
+      {
+        "relation_type": "REQUIRES_MATERIAL",
+        "source_entity": "Item",
+        "target_entity": "Item",
+        "source_table": "biz_process_step_input",
+        "build_method": "_add_bom_relations",
+        "edge_id_template": "biz_process_step_input:{source_row_id}",
+        "description": "Connects an output item to an input material required by its process.",
+        "key_properties": [
+          "output_item_code",
+          "input_item_code",
+          "quantity",
+          "process_code",
+          "process_id_ref"
+        ]
+      },
+      {
+        "relation_type": "CAN_BE_SUBSTITUTED_BY",
+        "source_entity": "Item",
+        "target_entity": "Item",
+        "source_table": "biz_item_substitution",
+        "build_method": "_add_substitution_relations",
+        "edge_id_template": "biz_item_substitution:{source_row_id}",
+        "description": "Connects an item to a candidate substitute item.",
+        "key_properties": [
+          "item_code",
+          "substitution_item_code"
+        ]
+      },
+      {
+        "relation_type": "DELIVERS_ORDER",
+        "source_entity": "Task",
+        "target_entity": "Order",
+        "source_table": "biz_order_delivery_result",
+        "build_method": "_add_delivery_relations",
+        "edge_id_template": "biz_order_delivery_result:task-order:{source_row_id}",
+        "description": "Connects a task to an order delivery result.",
+        "key_properties": [
+          "order_code",
+          "item_code",
+          "quantity",
+          "delivery_day",
+          "production_start_day",
+          "production_end_day",
+          "is_late",
+          "delay_days"
+        ]
+      },
+      {
+        "relation_type": "DELIVERED_ITEM",
+        "source_entity": "Order",
+        "target_entity": "Item",
+        "source_table": "biz_order_delivery_result",
+        "build_method": "_add_delivery_relations",
+        "edge_id_template": "biz_order_delivery_result:order-item:{source_row_id}",
+        "description": "Connects an order to an item actually delivered for that order.",
+        "key_properties": [
+          "order_code",
+          "item_code",
+          "quantity",
+          "delivery_day",
+          "is_late",
+          "delay_days"
+        ]
+      },
+      {
+        "relation_type": "DELIVERS_ITEM",
+        "source_entity": "Task",
+        "target_entity": "Item",
+        "source_table": "biz_order_delivery_result",
+        "build_method": "_add_delivery_relations",
+        "edge_id_template": "biz_order_delivery_result:task-item:{source_row_id}",
+        "description": "Connects a task to an item delivered by the task.",
+        "key_properties": [
+          "task_id",
+          "order_code",
+          "item_code",
+          "quantity",
+          "delivery_day"
+        ]
+      },
+      {
+        "relation_type": "PRODUCES_ON",
+        "source_entity": "Task",
+        "target_entity": "Machine",
+        "source_table": "biz_machine_production_result",
+        "build_method": "_add_production_relations",
+        "edge_id_template": "biz_machine_production_result:task-machine:{source_row_id}",
+        "description": "Connects a task to a machine used in the task production result.",
+        "key_properties": [
+          "task_id",
+          "machine_code",
+          "item_code",
+          "amount",
+          "position",
+          "day",
+          "produced_quantity",
+          "production_day"
+        ]
+      },
+      {
+        "relation_type": "PRODUCES_ITEM",
+        "source_entity": "Machine",
+        "target_entity": "Item",
+        "source_table": "biz_machine_production_result",
+        "build_method": "_add_production_relations",
+        "edge_id_template": "biz_machine_production_result:machine-item:{source_row_id}",
+        "description": "Connects a machine to the item it produced in a task production result.",
+        "key_properties": [
+          "task_id",
+          "machine_code",
+          "item_code",
+          "amount",
+          "position",
+          "day",
+          "produced_quantity",
+          "production_day"
+        ]
+      },
+      {
+        "relation_type": "USES_TOOL_IN_TASK",
+        "source_entity": "Machine",
+        "target_entity": "Tool",
+        "source_table": "biz_machine_production_result",
+        "build_method": "_add_production_relations",
+        "edge_id_template": "biz_machine_production_result:machine-tool:{source_row_id}",
+        "description": "Connects a machine to the tool used by that machine during scheduled production.",
+        "key_properties": [
+          "task_id",
+          "machine_code",
+          "tool_code",
+          "item_code",
+          "amount",
+          "position",
+          "day"
+        ]
+      },
+      {
+        "relation_type": "CAN_RUN_ON",
+        "source_entity": "Item",
+        "target_entity": "Machine",
+        "source_table": "biz_item_machine_relation",
+        "build_method": "_add_resources",
+        "edge_id_template": "biz_item_machine_relation:{source_row_id}",
+        "description": "Connects an item to a machine that can produce it.",
+        "key_properties": [
+          "item_code",
+          "machine_code",
+          "yield_value"
+        ]
+      },
+      {
+        "relation_type": "REQUIRES_TOOL",
+        "source_entity": "Item",
+        "target_entity": "Tool",
+        "source_table": "biz_item_tool_relation",
+        "build_method": "_add_resources",
+        "edge_id_template": "biz_item_tool_relation:{source_row_id}",
+        "description": "Connects an item to a tool required to produce it.",
+        "key_properties": [
+          "item_code",
+          "tool_code"
+        ]
+      },
+      {
+        "relation_type": "SUBSTITUTED_BY_IN_TASK",
+        "source_entity": "Item",
+        "target_entity": "Item",
+        "source_table": "biz_item_substitution_result",
+        "build_method": "_add_task_substitution_relations",
+        "edge_id_template": "biz_item_substitution_result:{source_row_id}",
+        "description": "Connects an original item to the substitute item actually used in a task.",
+        "key_properties": [
+          "task_id",
+          "item_code",
+          "substitute_item_code",
+          "quantity",
+          "remark",
+          "shortage_quantity",
+          "required_quantity",
+          "inventory_quantity",
+          "substitute_available_quantity"
+        ]
+      },
+      {
+        "relation_type": "HAS_DELAY_COST_FOR",
+        "source_entity": "Task",
+        "target_entity": "Order",
+        "source_table": "biz_delay_cost",
+        "build_method": "_add_delay_cost_relations",
+        "edge_id_template": "biz_delay_cost:{source_row_id}",
+        "description": "Connects a task to an order that caused or received delay-cost records.",
+        "key_properties": [
+          "task_id",
+          "order_code",
+          "backlog_cost",
+          "time",
+          "value"
+        ],
+        "current_dirty_data_compatibility": "Task association uses biz_delay_cost.remark LIKE '%{task_id}%'."
+      },
+      {
+        "relation_type": "HAS_LOG",
+        "source_entity": "Task",
+        "target_entity": "BusinessLog",
+        "source_table": "business_log",
+        "build_method": "_add_logs",
+        "edge_id_template": "task:{task_id}|HAS_LOG|business-log:{task_id}:{id_or_hash}",
+        "description": "Connects a task to its business log records.",
+        "key_properties": [
+          "task_id",
+          "id"
+        ]
+      },
+      {
+        "relation_type": "MENTIONS_ITEM",
+        "source_entity": "BusinessLog",
+        "target_entity": "Item",
+        "source_table": "business_log",
+        "build_method": "_add_logs",
+        "edge_id_template": "business-log:{task_id}:{id_or_hash}|MENTIONS_ITEM|item:{item_code}",
+        "description": "Connects a business log to an item mentioned in the log text.",
+        "key_properties": [
+          "task_id",
+          "id",
+          "mentioned_item_code"
+        ],
+        "parser": {
+          "input_field": "business_log.log",
+          "rule": "Create MENTIONS_ITEM when an item_code already in item scope is a substring of log text."
+        }
+      }
+    ]
+  }
+}

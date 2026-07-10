@@ -1,7 +1,9 @@
+name: scheduling-rca
+
 services:
   neo4j:
     image: neo4j:5-community
-    container_name: order-delay-neo4j
+    container_name: scheduling-rca-neo4j
     environment:
       NEO4J_AUTH: neo4j/password
       NEO4J_PLUGINS: '["apoc"]'
@@ -21,15 +23,15 @@ services:
     build:
       context: .
       dockerfile: services/action_service/Dockerfile
-    image: order-delay-action-service:demo
-    container_name: order-delay-action-service
+    image: scheduling-rca-action-service:demo
+    container_name: scheduling-rca-action-service
     depends_on:
       neo4j:
         condition: service_healthy
     environment:
       SQLITE_DB_PATH: /app/data/demo.db
-      ONTOLOGY_RESOURCES_PATH: /app/case/order_delay_rca/ontology/order-delay-resources.json
-      ONTOLOGY_SQL_PATH: /app/case/order_delay_rca/ontology/order-delay-sql.json
+      ONTOLOGY_RESOURCES_PATH: /app/case/scheduling_rca/ontology/resource/resource_ontology.json
+      ONTOLOGY_SQL_PATH: /app/case/scheduling_rca/sql/sql_bindings.json
       RCA_MODULE_PATH: /app
       RCA_SQL_BINDINGS_PATH: /app/case/scheduling_rca/sql/sql_bindings.json
       PYTHONPATH: /app
@@ -42,6 +44,7 @@ services:
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       NEKOCLAW_GATEWAY_URL: ws://nekoclaw-agent:18789
       NEKOCLAW_GW_TOKEN: ${NEKOCLAW_GW_TOKEN:-demo-token}
+      RCA_GRAPH_ID_PREFIX: scheduling-rca
       RCA_MAX_ORDERS: 3
       RCA_MAX_ITEMS_PER_ORDER: 5
     ports:
@@ -54,12 +57,12 @@ services:
     build:
       context: .
       dockerfile: services/nekoclaw_agent/Dockerfile
-    image: order-delay-nekoclaw-agent:demo
-    container_name: order-delay-nekoclaw-agent
+    image: scheduling-rca-nekoclaw-agent:demo
+    container_name: scheduling-rca-nekoclaw-agent
     depends_on:
       - action-service
     environment:
-      ORDER_DELAY_ACTION_BASE_URL: http://action-service:8000
+      SCHEDULING_RCA_ACTION_BASE_URL: http://action-service:8000
       NEKOCLAW_PROVIDER: ${NEKOCLAW_PROVIDER:-openai}
       NEKOCLAW_MODEL: ${NEKOCLAW_MODEL:-gpt-4o-mini}
       NEKOCLAW_BASE_URL: ${NEKOCLAW_BASE_URL:-https://api.openai.com/v1}
@@ -72,8 +75,8 @@ services:
     build:
       context: .
       dockerfile: services/web/Dockerfile
-    image: order-delay-web:demo
-    container_name: order-delay-web
+    image: scheduling-rca-web:demo
+    container_name: scheduling-rca-web
     depends_on:
       - action-service
       - nekoclaw-agent

@@ -11,7 +11,7 @@
     },
     "graph": {
       "store": "neo4j",
-      "graph_id_template": "order-delay:{task_id}:all",
+      "graph_id_template": "scheduling-rca:{task_id}:all",
       "node_id_rules": {
         "Task": "task:{task_id}",
         "CostResult": "cost-result:{id_or_hash}",

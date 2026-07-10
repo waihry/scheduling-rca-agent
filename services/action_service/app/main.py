@@ -340,7 +340,7 @@ async def analyze_with_neko(request: StartRcaRequest) -> NekoRcaResponse:
     )
     return NekoRcaResponse(
         session_id=str(result.get("run_id") or session_key),
-        graph_id=f"order-delay:{task_id}:all",
+        graph_id=f"scheduling-rca:{task_id}:all",
         status="COMPLETED",
         answer=answer,
         steps=steps,

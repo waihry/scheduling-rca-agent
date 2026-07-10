@@ -88,7 +88,7 @@ class SchedulingRcaAnalyzer:
         intent = classify_question_intent(question)
         answer_goal = infer_answer_goal(question, initial_entity_type=initial_entity.type)
         session_id = f"rca_{uuid4().hex[:12]}"
-        graph_id = f"order-delay:{task_id}:all"
+        graph_id = f"scheduling-rca:{task_id}:all"
 
         state = RCAState(
             session_id=session_id,

@@ -1,0 +1,218 @@
+{
+  "resource_entities": {
+    "name": "scheduling_rca_entity_resources",
+    "version": "0.1.0",
+    "source_file": "../resource_ontology.json",
+    "description": "Entity resources extracted from the scheduling RCA resource ontology. This file describes graph node resources only.",
+    "graph_store": "neo4j",
+    "database": {
+      "type": "sqlite",
+      "path": "data/demo.db"
+    },
+    "source_trace_fields": [
+      "source_table",
+      "source_row_id"
+    ],
+    "entities": [
+      {
+        "entity_type": "Task",
+        "core_entity": true,
+        "node_id_template": "task:{task_id}",
+        "label_template": "Task {task_id}",
+        "description": "A scheduling task. It is usually the start entity for delay-cost RCA.",
+        "source": {
+          "primary_table": "algorithm_task",
+          "primary_query": "SELECT * FROM algorithm_task WHERE task_id = :task_id",
+          "primary_key": "task_id",
+          "fallback_when_missing": {
+            "task_id": "{task_id}"
+          },
+          "property_enrichment": [
+            {
+              "table": "biz_cost_result",
+              "join": "biz_cost_result.task_id = algorithm_task.task_id",
+              "merge_rule": "Cost fields are merged into Task properties. If a field collides with an existing task field, the cost field is prefixed with cost_."
+            }
+          ]
+        },
+        "key_properties": [
+          "task_id",
+          "status",
+          "type",
+          "period_start_date",
+          "start_time",
+          "production_cost",
+          "setup_cost",
+          "delay_cost",
+          "expiry_cost",
+          "holding_cost",
+          "safe_holding_cost",
+          "substitution_cost",
+          "total_cost",
+          "cost_source_table",
+          "cost_source_row_id"
+        ]
+      },
+      {
+        "entity_type": "CostResult",
+        "core_entity": false,
+        "node_id_template": "cost-result:{id_or_hash}",
+        "label_template": "CostResult {task_id}",
+        "description": "A cost result row for a scheduling task. It supports cost-profile and delay-cost evidence analysis.",
+        "source": {
+          "primary_table": "biz_cost_result",
+          "primary_query": "SELECT * FROM biz_cost_result ORDER BY task_id, id",
+          "primary_key": "id",
+          "fallback_key": "sha1(row)"
+        },
+        "key_properties": [
+          "id",
+          "task_id",
+          "status",
+          "type",
+          "period_start_date",
+          "start_time",
+          "production_cost",
+          "setup_cost",
+          "delay_cost",
+          "expiry_cost",
+          "holding_cost",
+          "safe_holding_cost",
+          "substitution_cost",
+          "total_cost"
+        ]
+      },
+      {
+        "entity_type": "Order",
+        "core_entity": true,
+        "node_id_template": "order:{order_code}",
+        "label_template": "{order_code}",
+        "description": "A customer or business order involved in a scheduling task.",
+        "source": {
+          "primary_table": "biz_order",
+          "primary_query": "fetch_order_headers",
+          "primary_key": "order_code",
+          "aggregation": {
+            "group_by": [
+              "order_code",
+              "lot"
+            ],
+            "fields": {
+              "last_due_date": "MAX(last_due_date)",
+              "priority": "MAX(priority)",
+              "allow_backlog": "MAX(allow_backlog)",
+              "order_quantity": "SUM(quantity)",
+              "line_count": "COUNT(*)"
+            }
+          },
+          "task_scope_filter": "When scoped_order_codes is non-empty, only order_code values in scoped_order_codes are included."
+        },
+        "key_properties": [
+          "order_code",
+          "lot",
+          "last_due_date",
+          "priority",
+          "allow_backlog",
+          "order_quantity",
+          "line_count"
+        ]
+      },
+      {
+        "entity_type": "Item",
+        "core_entity": true,
+        "node_id_template": "item:{item_code}",
+        "label_template": "item_name if available, otherwise item_code",
+        "description": "A product, semi-finished item, raw material, demanded item, produced item or substitute item.",
+        "source": {
+          "seed_sources": [
+            "biz_order.item_code",
+            "biz_order_delivery_result.item_code",
+            "biz_machine_production_result.item_code",
+            "biz_process_step_input.input_item_code",
+            "biz_process.item_code",
+            "biz_item_substitution.item_code",
+            "biz_item_substitution.substitution_item_code",
+            "biz_item_substitution_result.item_code",
+            "biz_item_substitution_result.substitute_item_code",
+            "business_log text mentions"
+          ],
+          "property_table": "biz_item",
+          "property_query": "SELECT * FROM biz_item ORDER BY item_code",
+          "property_filter": "Only enrich items already discovered in the current graph scope.",
+          "inventory_enrichment": {
+            "table": "biz_inv",
+            "query": "SELECT item_code, SUM(quantity) AS inventory_quantity, COUNT(*) AS inventory_rows FROM biz_inv GROUP BY item_code",
+            "join": "biz_inv.item_code = Item.item_code"
+          }
+        },
+        "key_properties": [
+          "item_code",
+          "item_name",
+          "inventory_quantity",
+          "inventory_rows",
+          "inventory_source_table"
+        ]
+      },
+      {
+        "entity_type": "Machine",
+        "core_entity": true,
+        "node_id_template": "machine:{machine_code}",
+        "label_template": "{machine_code}",
+        "description": "A machine that can produce items or is used by a scheduling task.",
+        "source": {
+          "primary_table": "biz_machine",
+          "primary_query": "SELECT * FROM biz_machine ORDER BY machine_code",
+          "primary_key": "machine_code",
+          "additional_seed_sources": [
+            "biz_machine_production_result.machine_code",
+            "biz_item_machine_relation.machine_code"
+          ]
+        },
+        "key_properties": [
+          "machine_code",
+          "capacity"
+        ]
+      },
+      {
+        "entity_type": "Tool",
+        "core_entity": true,
+        "node_id_template": "tool:{tool_code}",
+        "label_template": "{tool_code}",
+        "description": "A tool required by an item or used by a machine during scheduled production.",
+        "source": {
+          "primary_table": "biz_tool",
+          "primary_query": "SELECT * FROM biz_tool ORDER BY tool_code",
+          "primary_key": "tool_code",
+          "additional_seed_sources": [
+            "biz_machine_production_result.tool_code",
+            "biz_item_tool_relation.tool_code"
+          ]
+        },
+        "key_properties": [
+          "tool_code"
+        ],
+        "current_limitation": "graph_builder.py treats biz_machine_production_result.tool_code as a single tool code and does not split comma-separated tool codes."
+      },
+      {
+        "entity_type": "BusinessLog",
+        "core_entity": true,
+        "node_id_template": "business-log:{task_id}:{id_or_hash}",
+        "label_template": "Log {id_or_hash}",
+        "description": "A business log record for a scheduling task. It can provide auxiliary RCA evidence.",
+        "source": {
+          "primary_table": "business_log",
+          "primary_query": "SELECT * FROM business_log WHERE task_id = :task_id ORDER BY id",
+          "primary_key": "id",
+          "fallback_key": "sha1(row)",
+          "task_scope_filter": "business_log.task_id = requested task_id"
+        },
+        "key_properties": [
+          "task_id",
+          "id",
+          "type",
+          "log"
+        ]
+      }
+    ]
+  }
+}
