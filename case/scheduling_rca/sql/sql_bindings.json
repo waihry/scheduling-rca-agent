@@ -1,10 +1,10 @@
 {
   "name": "scheduling-rca-sql-bindings",
   "version": "0.2.0",
-  "database": "data/demo.db",
+  "database": "mysql://demo",
   "execution_policy": {
     "parameter_style": "named",
-    "allowed_executors": ["sqlite"],
+    "allowed_executors": ["mysql"],
     "llm_may_generate_sql": false,
     "note": "SQL 只能来自本文件绑定，LLM 只能选择 sql_ref 和填入参数。"
   },

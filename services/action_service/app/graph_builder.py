@@ -8,7 +8,7 @@ from typing import Any
 from .config import Settings
 from .neo4j_client import Neo4jGraphStore
 from .schemas import BuildGraphResponse, EvidencePath, GraphEdge, GraphNode, QueryGraphResponse
-from .sqlite_repository import SQLiteRepository
+from .mysql_repository import MySQLRepository
 
 
 def _hash(value: str) -> str:
@@ -90,7 +90,7 @@ class GraphAccumulator:
 
 
 class OrderDelayGraphBuilder:
-    def __init__(self, settings: Settings, repo: SQLiteRepository, graph_store: Neo4jGraphStore) -> None:
+    def __init__(self, settings: Settings, repo: MySQLRepository, graph_store: Neo4jGraphStore) -> None:
         self.settings = settings
         self.repo = repo
         self.graph_store = graph_store

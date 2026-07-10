@@ -15,7 +15,7 @@ from .neko_gateway_client import NekoGatewayError, run_neko_chat
 from .neo4j_client import Neo4jGraphStore
 from .ontology import OntologyRepository
 from .rca_analyzer import SchedulingRcaAnalyzer
-from .sqlite_repository import SQLiteRepository
+from .mysql_repository import MySQLRepository
 from .actions.registry import build_default_registry
 from .agent_runtime.runtime import LlmActionAgentRuntime
 from .agent_runtime.schemas import CreateSessionRequest as LlmRcaSessionRequest
@@ -70,7 +70,7 @@ class NekoRcaResponse(BaseModel):
 class AppState:
     settings: Settings
     ontology: OntologyRepository
-    repo: SQLiteRepository
+    repo: MySQLRepository
     graph_store: Neo4jGraphStore
     builder: SchedulingGraphBuilder
     rca_analyzer: SchedulingRcaAnalyzer
@@ -84,7 +84,7 @@ state = AppState()
 async def lifespan(app: FastAPI):
     state.settings = load_settings()
     state.ontology = OntologyRepository(state.settings.ontology_resources_path, state.settings.ontology_sql_path)
-    state.repo = SQLiteRepository(state.settings.sqlite_db_path, state.ontology)
+    state.repo = MySQLRepository(state.settings, state.ontology)
     state.graph_store = Neo4jGraphStore(
         state.settings.neo4j_uri,
         state.settings.neo4j_user,
@@ -122,7 +122,12 @@ app = FastAPI(
 def health() -> dict[str, object]:
     return {
         "status": "ok",
-        "sqlite_db_path": str(state.settings.sqlite_db_path),
+        "database": {
+            "driver": "mysql",
+            "host": state.settings.mysql_host,
+            "port": state.settings.mysql_port,
+            "name": state.settings.mysql_database,
+        },
         "neo4j_uri": state.settings.neo4j_uri,
     }
 

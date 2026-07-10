@@ -7,7 +7,12 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class Settings:
-    sqlite_db_path: Path
+    mysql_host: str
+    mysql_port: int
+    mysql_database: str
+    mysql_username: str
+    mysql_password: str
+    mysql_use_ssl: bool
     ontology_resources_path: Path
     ontology_sql_path: Path
     neo4j_uri: str
@@ -25,7 +30,12 @@ def _path_env(name: str, default: str) -> Path:
 
 def load_settings() -> Settings:
     return Settings(
-        sqlite_db_path=_path_env("SQLITE_DB_PATH", "/app/data/demo.db"),
+        mysql_host=os.environ.get("MYSQL_HOST", "127.0.0.1"),
+        mysql_port=int(os.environ.get("MYSQL_PORT", "3306")),
+        mysql_database=os.environ.get("MYSQL_DATABASE", "demo"),
+        mysql_username=os.environ.get("MYSQL_USERNAME", "root"),
+        mysql_password=os.environ.get("MYSQL_PASSWORD", ""),
+        mysql_use_ssl=os.environ.get("MYSQL_USE_SSL", "true").lower() in {"1", "true", "yes"},
         ontology_resources_path=_path_env(
             "ONTOLOGY_RESOURCES_PATH",
             "/app/case/scheduling_rca/ontology/resource/resource_ontology.json",

@@ -6,8 +6,8 @@
     "source_of_truth_for_current_mapping": "services/action_service/app/graph_builder.py",
     "runtime_consumed": false,
     "database": {
-      "type": "sqlite",
-      "path": "data/demo.db"
+      "type": "mysql",
+      "database": "demo"
     },
     "graph": {
       "store": "neo4j",

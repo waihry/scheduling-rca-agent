@@ -1,11 +1,11 @@
 # Scheduling RCA Agent
 
-Scheduling RCA Agent is a Dockerized demo for scheduling root-cause analysis. It builds a Neo4j knowledge graph from SQLite scheduling data, exposes fine-grained RCA actions through a FastAPI backend, and provides a browser UI for graph construction and RCA testing.
+Scheduling RCA Agent is a Dockerized demo for scheduling root-cause analysis. It builds a Neo4j knowledge graph from MySQL scheduling data, exposes fine-grained RCA actions through a FastAPI backend, and provides a browser UI for graph construction and RCA testing.
 
 ## What Runs
 
 ```text
-SQLite demo.db
+Remote MySQL
   -> action-service
       -> build scheduling RCA knowledge graph
       -> execute graph/action tools
@@ -17,6 +17,7 @@ SQLite demo.db
 ## Requirements
 
 - Docker Desktop or Docker Engine with Docker Compose
+- A reachable MySQL instance containing the scheduling tables
 - An LLM-compatible API key if you want to run the LLM/NekoClaw RCA agent
 
 ## Quick Start
@@ -58,6 +59,12 @@ NEKOCLAW_MODEL=gpt-4o-mini
 NEKOCLAW_BASE_URL=https://api.openai.com/v1
 OPENAI_API_KEY=replace-with-your-key
 NEKOCLAW_GW_TOKEN=demo-token
+MYSQL_HOST=your-mysql-host
+MYSQL_PORT=3306
+MYSQL_DATABASE=demo
+MYSQL_USERNAME=your-username
+MYSQL_PASSWORD=your-password
+MYSQL_USE_SSL=true
 ```
 
 DeepSeek-compatible APIs can also be used if they expose an OpenAI-compatible endpoint:
@@ -81,7 +88,7 @@ docker compose up -d --build
 The default `docker-compose.yml` is configured for `scheduling_rca`:
 
 ```text
-SQLite DB:       /app/data/demo.db
+MySQL source:    MYSQL_HOST / MYSQL_PORT / MYSQL_DATABASE
 SQL bindings:    /app/case/scheduling_rca/sql/sql_bindings.json
 Resource model:  /app/case/scheduling_rca/ontology/resource/resource_ontology.json
 Graph ID format: scheduling-rca:{task_id}:all
