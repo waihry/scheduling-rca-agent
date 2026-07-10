@@ -29,7 +29,7 @@ services:
       neo4j:
         condition: service_healthy
     environment:
-      SQLITE_DB_PATH: /app/data/demo.db
+      SQLITE_DB_PATH: /runtime/demo.db
       ONTOLOGY_RESOURCES_PATH: /app/case/scheduling_rca/ontology/resource/resource_ontology.json
       ONTOLOGY_SQL_PATH: /app/case/scheduling_rca/sql/sql_bindings.json
       RCA_MODULE_PATH: /app
@@ -51,7 +51,7 @@ services:
       - "8000:8000"
     volumes:
       - ./case:/app/case:ro
-      - ./data:/app/data
+      - ./data:/source-data:ro
 
   nekoclaw-agent:
     build:
